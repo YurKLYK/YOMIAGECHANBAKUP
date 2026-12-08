@@ -1,0 +1,12 @@
+aiohttp==3.14.3
+cryptography
+discord.py[voice]==2.7.1
+fastapi
+httpx
+numpy>=2.0,<3
+pytest
+pytest-asyncio
+python-dotenv==1.2.3
+requests==2.34.2
+ruff
+stripe
