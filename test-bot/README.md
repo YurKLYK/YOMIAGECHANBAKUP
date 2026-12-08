@@ -46,3 +46,7 @@ https://discord.com/oauth2/authorize?client_id=<APPLICATION_ID>&permissions=3681
 ## 未解決
 
 現スナップショットには `working/locales/` と `working/api_server/billing.py` が無い。実Bot検証前に揃える。
+
+## Museへのメール報告
+
+`src/email_reporter.py` で、異常・テスト結果・長時間稼働レポートをMuseのメールへ送れる。既定では無効で、同一キーの通知は15分間抑制し、トークン類とURLクエリは伏せる。SMTP認証情報は専用アカウント／アプリパスワードを使い、Gitへ入れない。
