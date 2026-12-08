@@ -1,0 +1,15 @@
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+exclude = [".venv", "backups", "artifacts", "voicevox_core"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B", "ASYNC"]
+ignore = ["E501"]
+
+[tool.pyright]
+pythonVersion = "3.13"
+typeCheckingMode = "basic"
+exclude = [".venv", "backups", "artifacts", "voicevox_core"]
+reportMissingImports = "warning"
+reportMissingTypeStubs = false

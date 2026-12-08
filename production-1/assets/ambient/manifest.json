@@ -1,0 +1,152 @@
+{
+  "light_rain": {
+    "title": "Rain (1).ogg",
+    "source": "https://commons.wikimedia.org/wiki/File:Rain%20%281%29.ogg",
+    "creator": "ezwa",
+    "license": "Public domain",
+    "license_url": "",
+    "file": "light_rain.opus",
+    "sha256": "7126fcdbce5b61f19169e91c100296dd2c9310a3e0dba1afa9d798da0acf6dc2",
+    "modified": "Trimmed to first 35 seconds, normalized to -20 LUFS, and transcoded to Opus 48 kHz stereo."
+  },
+  "heavy_rain": {
+    "title": "Rain and thunder (1).ogg",
+    "source": "https://commons.wikimedia.org/wiki/File:Rain%20and%20thunder%20%281%29.ogg",
+    "creator": "ezwa",
+    "license": "Public domain",
+    "license_url": "",
+    "file": "heavy_rain.opus",
+    "sha256": "2c136a94daf2dcedf793158da0eb40c2346d76437df81b31f20dacada695089c",
+    "modified": "Trimmed to first 35 seconds, normalized to -20 LUFS, and transcoded to Opus 48 kHz stereo."
+  },
+  "thunder": {
+    "title": "Rain and thunder.ogg",
+    "source": "https://commons.wikimedia.org/wiki/File:Rain%20and%20thunder.ogg",
+    "creator": "User:Caesar",
+    "license": "Public domain",
+    "license_url": "",
+    "file": "thunder.opus",
+    "sha256": "ef552974e24d77dfdf2b914e541d9243e1828010fc4d3f542dd4c5936bb5fff9",
+    "modified": "Trimmed to first 35 seconds, normalized to -20 LUFS, and transcoded to Opus 48 kHz stereo."
+  },
+  "wind": {
+    "title": "Wind in forest (Gravity Sound).wav",
+    "source": "https://commons.wikimedia.org/wiki/File:Wind%20in%20forest%20%28Gravity%20Sound%29.wav",
+    "creator": "Gravity Sound",
+    "license": "CC BY 4.0",
+    "license_url": "https://creativecommons.org/licenses/by/4.0",
+    "file": "wind.opus",
+    "sha256": "0515dfef081e90d14a4983cabc2e4089310810b0452ccc951fd120e65cf4bdcd",
+    "modified": "Trimmed to first 35 seconds, normalized to -20 LUFS, and transcoded to Opus 48 kHz stereo."
+  },
+  "waves": {
+    "title": "On a pebble beach.ogg",
+    "source": "https://commons.wikimedia.org/wiki/File:On%20a%20pebble%20beach.ogg",
+    "creator": "earthcalling",
+    "license": "Public domain",
+    "license_url": "",
+    "file": "waves.opus",
+    "sha256": "2e8c89c25c96c35ca113186d17f08ab2a9f9f576a3f7b9f39ebdb26d643d8f71",
+    "modified": "Trimmed to first 35 seconds, normalized to -20 LUFS, and transcoded to Opus 48 kHz stereo."
+  },
+  "stream": {
+    "title": "Shallow small river with stony riverbed.ogg",
+    "source": "https://commons.wikimedia.org/wiki/File:Shallow%20small%20river%20with%20stony%20riverbed.ogg",
+    "creator": "stephan",
+    "license": "Public domain",
+    "license_url": "",
+    "file": "stream.opus",
+    "sha256": "ae73449e31ff26db4e2970fe19649da515de97082ef0b9c489e052bb9da7355b",
+    "modified": "Trimmed to first 35 seconds, normalized to -20 LUFS, and transcoded to Opus 48 kHz stereo."
+  },
+  "forest": {
+    "title": "Forest ambience 2 (Gravity Sound).wav",
+    "source": "https://commons.wikimedia.org/wiki/File:Forest%20ambience%202%20%28Gravity%20Sound%29.wav",
+    "creator": "Gravity Sound",
+    "license": "CC BY 4.0",
+    "license_url": "https://creativecommons.org/licenses/by/4.0",
+    "file": "forest.opus",
+    "sha256": "b830a09618674f9010f44f2724e8c896878f84365f37fbc8e81ecbb5c47f9008",
+    "modified": "Trimmed to first 35 seconds, normalized to -20 LUFS, and transcoded to Opus 48 kHz stereo."
+  },
+  "birds": {
+    "title": "Bird call with so-called separated chirps.ogg",
+    "source": "https://commons.wikimedia.org/wiki/File:Bird%20call%20with%20so-called%20separated%20chirps.ogg",
+    "creator": "Jidanni",
+    "license": "CC0",
+    "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+    "file": "birds.opus",
+    "sha256": "50013f10ac90621be45e1ce85b57c23f0ad3b6fd1f67efdc30fb1e8e6d58a321",
+    "modified": "Trimmed to first 35 seconds, normalized to -20 LUFS, and transcoded to Opus 48 kHz stereo."
+  },
+  "night_insects": {
+    "title": "Conocephalus fuscus - sound.ogg",
+    "source": "https://commons.wikimedia.org/wiki/File:Conocephalus%20fuscus%20-%20sound.ogg",
+    "creator": "Baudewijn Odé",
+    "license": "CC BY-SA 4.0",
+    "license_url": "https://creativecommons.org/licenses/by-sa/4.0",
+    "file": "night_insects.opus",
+    "sha256": "8b3865f7c7c9b23c6692a28491de9ad6c8dccd8f5c717eb1768b3313abd084ed",
+    "modified": "Trimmed to first 35 seconds, normalized to -20 LUFS, and transcoded to Opus 48 kHz stereo."
+  },
+  "campfire": {
+    "title": "Campfire sound ambience.ogg",
+    "source": "https://commons.wikimedia.org/wiki/File:Campfire%20sound%20ambience.ogg",
+    "creator": "Glaneur de sons",
+    "license": "CC BY 3.0",
+    "license_url": "https://creativecommons.org/licenses/by/3.0",
+    "file": "campfire.opus",
+    "sha256": "272093d5c180fbd3880baddded4d158a0c1719f9a85af5d09888cafec96cc67d",
+    "modified": "Trimmed to first 35 seconds, normalized to -20 LUFS, and transcoded to Opus 48 kHz stereo."
+  },
+  "cafe": {
+    "title": "Cafe ambiance.ogg",
+    "source": "https://commons.wikimedia.org/wiki/File:Cafe%20ambiance.ogg",
+    "creator": "Marble Toast",
+    "license": "CC0",
+    "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+    "file": "cafe.opus",
+    "sha256": "888f66944f4160a6daf3d345fd470a24823730e0486fe69080c79c8e4ece19b1",
+    "modified": "Trimmed to first 35 seconds, normalized to -20 LUFS, and transcoded to Opus 48 kHz stereo."
+  },
+  "train": {
+    "title": "Sound of a MoHa 201 series electric multiple unit train on the Chūō Main Line (Ochanomizu–Yotsuya), Tokyo, Japan - 20101010.ogg",
+    "source": "https://commons.wikimedia.org/wiki/File:Sound%20of%20a%20MoHa%20201%20series%20electric%20multiple%20unit%20train%20on%20the%20Ch%C5%AB%C5%8D%20Main%20Line%20%28Ochanomizu%E2%80%93Yotsuya%29%2C%20Tokyo%2C%20Japan%20-%2020101010.ogg",
+    "creator": "Toshinori baba.",
+    "license": "Public domain",
+    "license_url": "",
+    "file": "train.opus",
+    "sha256": "5e2d6bae7ada1905493bfa87bfa53c432c3fb415bd9f732eea0b785597216017",
+    "modified": "Trimmed to first 35 seconds, normalized to -20 LUFS, and transcoded to Opus 48 kHz stereo."
+  },
+  "clock": {
+    "title": "Clock (tic tac).ogg",
+    "source": "https://commons.wikimedia.org/wiki/File:Clock%20%28tic%20tac%29.ogg",
+    "creator": "Saaabaaato",
+    "license": "CC0",
+    "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+    "file": "clock.opus",
+    "sha256": "53e7271df71aa94ab05d14ef55bf6ecac4da3bac3132d3edaea07e3c0cc86518",
+    "modified": "Trimmed to first 35 seconds, normalized to -20 LUFS, and transcoded to Opus 48 kHz stereo."
+  },
+  "keyboard": {
+    "title": "Computer keyboard.ogg",
+    "source": "https://commons.wikimedia.org/wiki/File:Computer%20keyboard.ogg",
+    "creator": "russiandoll",
+    "license": "Public domain",
+    "license_url": "",
+    "file": "keyboard.opus",
+    "sha256": "75a858cac83328e77eb8268ac373f0158dff7f1a61c3980d138b54a47b4a8dac",
+    "modified": "Trimmed to first 35 seconds, normalized to -20 LUFS, and transcoded to Opus 48 kHz stereo."
+  },
+  "air_conditioner": {
+    "title": "Air conditioner hum (Gravity Sound).wav",
+    "source": "https://commons.wikimedia.org/wiki/File:Air%20conditioner%20hum%20%28Gravity%20Sound%29.wav",
+    "creator": "Gravity Sound",
+    "license": "CC BY 4.0",
+    "license_url": "https://creativecommons.org/licenses/by/4.0",
+    "file": "air_conditioner.opus",
+    "sha256": "2fddfc697ea6976175dd001e31a580d88c9a4fb07664e90227544e2c1ac59bee",
+    "modified": "Trimmed to first 35 seconds, normalized to -20 LUFS, and transcoded to Opus 48 kHz stereo."
+  }
+}

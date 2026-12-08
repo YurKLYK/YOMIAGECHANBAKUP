@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "source": "YOMIAGE reviewed seed entries; no external API dependency",
+  "license": "Project data maintained by the project; verify upstream terms before importing external datasets",
+  "entries": {
+    "Noctis": "ノクティス",
+    "Prompto": "プロンプト",
+    "Ignis": "イグニス",
+    "Gladiolus": "グラディオラス",
+    "Final Fantasy": "ファイナルファンタジー",
+    "Hatsune Miku": "ハツネミク",
+    "KAITO": "カイト",
+    "Minecraft": "マインクラフト",
+    "Discord": "ディスコード",
+    "YouTube": "ユーチューブ",
+    "Nintendo": "ニンテンドー",
+    "PlayStation": "プレイステーション",
+    "Pokémon": "ポケモン",
+    "Pokemon": "ポケモン",
+    "Twitter": "ツイッター",
+    "X.com": "エックスドットコム"
+  }
+}

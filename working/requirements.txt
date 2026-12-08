@@ -1,0 +1,21 @@
+discord.py[voice]==2.7.1
+# PyPI 0.5.2a179 cannot decrypt Discord's DAVE voice packets on discord.py
+# 2.7.x and terminates with OpusError("corrupted stream"). Pin upstream PR #58
+# until the receive extension publishes the DAVE fix.
+discord-ext-voice-recv @ git+https://github.com/imayhaveborkedit/discord-ext-voice-recv.git@03dd1e2dafe85522cc458441cd5b143b136ac836
+PyNaCl==1.5.0
+requests==2.34.2
+aiohttp==3.14.3
+numpy>=2.0,<3
+gradio_client==2.6.0
+python-dotenv==1.2.3
+voicevox-core @ https://github.com/VOICEVOX/voicevox_core/releases/download/0.16.4/voicevox_core-0.16.4-cp310-abi3-win_amd64.whl ; sys_platform == "win32" and platform_machine == "AMD64"
+voicevox-core @ https://github.com/VOICEVOX/voicevox_core/releases/download/0.16.4/voicevox_core-0.16.4-cp310-abi3-manylinux_2_34_x86_64.whl ; sys_platform == "linux" and platform_machine == "x86_64"
+pyopenjtalk==0.4.1
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.8.0+cpu
+transformers==4.57.1
+fugashi==1.5.2
+unidic-lite==1.0.8
+yt-dlp==2026.8.19
+faster-whisper==1.2.1

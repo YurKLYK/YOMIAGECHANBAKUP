@@ -1,0 +1,21 @@
+# Production release repository: allow only reviewed source and instructions.
+*
+!/.gitignore
+!/AGENTS.md
+!/main.py
+!/requirements.txt
+!/pyproject.toml
+!/src/
+!/src/**/
+!/src/**/*.py
+!/src/*.py
+!/src/*.json
+!/second-bot/
+!/second-bot/run.py
+!/second-bot/.env.example
+
+!/assets/
+!/assets/ambient/
+!/assets/ambient/*.opus
+!/assets/ambient/manifest.json
+!/assets/ambient/ATTRIBUTION.md

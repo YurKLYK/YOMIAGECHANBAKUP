@@ -1,0 +1,1 @@
+"""YOMIAGECHAN application modules."""
