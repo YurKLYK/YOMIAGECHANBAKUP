@@ -56,14 +56,14 @@ def find_repeated_loop(pcm: bytes, *, threshold: float = 0.80) -> tuple[float, f
         one_silent = silent[:-lag] ^ silent[lag:]
         good = ~both_silent & ~one_silent & (similarity >= threshold)
         in_run = False
-        start = last_good = musical = gap = neutral = 0
+        start = musical = gap = neutral = 0
         sim_sum = 0.0
         best_run = None
 
         def close_run():
             nonlocal in_run, musical, sim_sum, gap, neutral, best_run
             if in_run and musical >= min_run:
-                candidate = (musical, sim_sum / musical, start, lag)
+                candidate = (musical, sim_sum / musical, start, lag)  # noqa: B023 - closure reads current run state
                 if best_run is None or musical > best_run[0]:
                     best_run = candidate
             in_run = False
@@ -88,7 +88,6 @@ def find_repeated_loop(pcm: bytes, *, threshold: float = 0.80) -> tuple[float, f
                 if not in_run:
                     in_run = True
                     start = index
-                last_good = index
                 musical += 1
                 sim_sum += float(similarity[index])
                 gap = neutral = 0
