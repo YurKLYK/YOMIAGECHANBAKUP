@@ -1,14 +1,11 @@
 import asyncio
 from array import array
-import json
-from pathlib import Path
 import random
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 
-from src.ambient_audio import AmbientClipCache, AmbientEngine, AmbientRegistry, PRESETS
+from src.ambient_audio import AmbientAssetError, AmbientClipCache, AmbientEngine, AmbientRegistry, PRESETS
 from src.audio_mixer import MusicSpeechMixer, PCM_FRAME_BYTES, mix_pcm_frames
 from src import user_data_db
 
@@ -117,7 +114,7 @@ def test_missing_asset_does_not_replace_current_preset(tmp_path):
         engine = AmbientEngine(cache, 1)
         await engine.add('clock')
         before = engine.status()
-        with pytest.raises(Exception):
+        with pytest.raises(AmbientAssetError):
             await engine.preset([('missing', .1)])
         assert engine.status() == before
     asyncio.run(scenario())
