@@ -35,7 +35,7 @@ class PerformanceMonitor:
                 total, idle = pairs[0][0]-self._last_cpu[0], pairs[0][1]-self._last_cpu[1]
                 if total > 0: data["cpu_percent"] = round(100*(total-idle)/total, 1)
             if self._last_cores:
-                data["cpu_per_core_percent"] = [round(100*(1-(idle-oi)/(total-ot)),1) for (total,idle),(ot,oi) in zip(pairs[1:],self._last_cores) if total > ot]
+                data["cpu_per_core_percent"] = [round(100*(1-(idle-oi)/(total-ot)),1) for (total,idle),(ot,oi) in zip(pairs[1:],self._last_cores, strict=False) if total > ot]
             self._last_cpu, self._last_cores = pairs[0], pairs[1:]
         mem = {}
         for line in (self._read("/proc/meminfo") or "").splitlines():
