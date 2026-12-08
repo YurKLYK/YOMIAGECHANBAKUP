@@ -305,8 +305,8 @@ def create_music_view(
                 controls += (("ambient", "環境音", "🎧", discord.ButtonStyle.secondary, 4),)
             for action, label, emoji, style, row in controls:
                 custom_id = (
-                    ui('ui.2281efa9a1da', v0=menu_custom_id) if action == "mix_settings"
-                    else ui('ui.74cc5214f1b5', v0=menu_custom_id, v1=action)
+                    f"{menu_custom_id}:mix_settings" if action == "mix_settings"
+                    else f"{menu_custom_id}:{action}"
                 )
                 button = discord.ui.Button(label=label, emoji=ui_emoji(emoji), style=style,
                     row=row, custom_id=custom_id)
