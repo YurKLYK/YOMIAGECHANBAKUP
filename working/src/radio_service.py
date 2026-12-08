@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 import discord
 from discord.opus import Decoder as OpusDecoder, OpusError
 
+from src.audio_quality import radioize_pcm_frame
 from src.audio_mixer import (
     MusicSpeechMixer,
     PCM_FRAME_BYTES,
@@ -47,9 +48,6 @@ RADIO_QUALITY_LABELS = {
 }
 FREE_RADIO_QUALITY_MODES = {"radio", "retro", "fm"}
 PAID_RADIO_QUALITY_MODES = {"high", "broadcast", "am", "sw"}
-
-
-from src.audio_quality import radioize_pcm_frame
 
 
 class _BroadcastRadioFilter:
