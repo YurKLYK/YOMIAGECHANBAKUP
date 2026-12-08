@@ -421,7 +421,7 @@ def create_command_menu_view(
                     BUTTON_LABELS[action], button_emoji(action), discord.ButtonStyle.secondary
                 ))
                 button = discord.ui.Button(label=label, emoji=emoji, style=style, row=row,
-                                           custom_id=ui('ui.74cc5214f1b5', v0=menu_custom_id, v1=action))
+                                           custom_id=f"{menu_custom_id}:{action}")
 
                 @locale_context
                 async def on_click(interaction, selected=action):
@@ -440,7 +440,7 @@ def create_command_menu_view(
                 ):
                     button = discord.ui.Button(
                         label=ui('ui.e05ad59e9925', v0=label, v1=self.page + 1, v2=self.page_count), row=4,
-                        disabled=disabled, custom_id=ui('ui.3b7339b79e1a', v0=menu_custom_id, v1=direction),
+                        disabled=disabled, custom_id=f"{menu_custom_id}:page:{direction}",
                     )
                     @locale_context
                     async def turn(interaction, step=direction):
