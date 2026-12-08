@@ -13,7 +13,7 @@ voicevox-core @ https://github.com/VOICEVOX/voicevox_core/releases/download/0.16
 voicevox-core @ https://github.com/VOICEVOX/voicevox_core/releases/download/0.16.4/voicevox_core-0.16.4-cp310-abi3-manylinux_2_34_x86_64.whl ; sys_platform == "linux" and platform_machine == "x86_64"
 pyopenjtalk==0.4.1
 --extra-index-url https://download.pytorch.org/whl/cpu
-torch==2.8.0+cpu
+torch==2.15.0+cpu
 transformers==4.57.1
 fugashi==1.5.2
 unidic-lite==1.0.8
