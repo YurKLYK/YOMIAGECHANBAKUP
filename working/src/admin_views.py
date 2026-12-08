@@ -372,7 +372,7 @@ def create_congestion_view(is_bot_admin, policy_record, get_policy, set_policy, 
                 policy = copy.deepcopy(latest["policy"])
                 thresholds = dict(zip(
                     ("clear_connections", "busy_connections", "queue_connections",
-                     "operational_limit", "safety_limit"), values,
+                     "operational_limit", "safety_limit"), values, strict=False,
                 ))
                 if self.machine_id is None:
                     policy["global"] = thresholds
