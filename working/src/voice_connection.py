@@ -3,6 +3,7 @@ from src.i18n import ui, ui_join, ui_send
 
 import asyncio
 import inspect
+import os
 import logging
 import time
 from contextlib import suppress
@@ -21,6 +22,35 @@ _request_invalidation_events: dict[int, asyncio.Event] = {}
 _permission_notice_sent_at: dict[tuple[int, int, int], float] = {}
 PERMISSION_NOTICE_COOLDOWN_SECONDS = 180.0
 _admission_manager = None
+
+
+_tsukemono_attach = None
+
+
+def configure_tsukemono_attach(callback) -> None:
+    """Register a callback(guild_id, voice_client) for Tsukemono mode.
+
+    Called after every successful connect/reuse/move so packet-arrival
+    detection can hook the (possibly new) voice client. ``None`` disables.
+    """
+    global _tsukemono_attach
+    _tsukemono_attach = callback
+
+
+def _notify_tsukemono_attach(guild_id, voice_client) -> None:
+    if _tsukemono_attach is None or voice_client is None:
+        return
+    try:
+        _tsukemono_attach(guild_id, voice_client)
+    except Exception:
+        logger.exception("tsukemono attach callback failed: guild=%s", guild_id)
+
+
+def _tsukemono_mode() -> bool:
+    return any(
+        os.environ.get(key, "").strip().lower() in ("1", "true", "yes", "on")
+        for key in ("YOMIAGE_TSUKEMONO", "TSUKEMONO_EDITION")
+    )
 
 
 def configure_admission(manager) -> None:
@@ -210,6 +240,7 @@ async def connect_voice_channel(
             if existing.channel.id == channel.id:
                 _record_success(channel_key)
                 logger.info("voice connect reused: %s reason=%s", _channel_label(channel), reason)
+                _notify_tsukemono_attach(guild.id, existing)
                 return existing
             raise RuntimeError(ui('ui.090ed90f8255'))
 
@@ -277,6 +308,10 @@ async def connect_voice_channel(
                         attempts,
                     )
                     connect_options = {"timeout": timeout, "reconnect": True}
+                    if _tsukemono_mode():
+                        # Tsukemono packet detection needs other members'
+                        # voice packets, so the bot must not join deafened.
+                        connect_options["self_deaf"] = False
                     if cls is not None:
                         connect_options["cls"] = cls
                     voice = await _connect_until_invalidated(
@@ -311,6 +346,7 @@ async def connect_voice_channel(
                         attempt + 1,
                         attempts,
                     )
+                    _notify_tsukemono_attach(guild.id, voice)
                     return voice
                 except (TimeoutError, discord.ConnectionClosed, OSError) as error:
                     logger.warning(
@@ -376,6 +412,7 @@ async def move_voice_channel(guild, channel, *, reason: str, validator=None):
         logger.info("voice move requested: guild=%s from=%s to=%s reason=%s", guild.id, voice.channel.id, channel.id, reason)
         await voice.move_to(channel)
         logger.info("voice move success: guild=%s channel=%s reason=%s", guild.id, channel.id, reason)
+        _notify_tsukemono_attach(guild.id, voice)
         return voice
 
 

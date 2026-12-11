@@ -2,8 +2,11 @@
 
 作成: 2026-12-11 / 前提調査: `research-repo.md`, `research-speaking.md`, `PLAN.md`
 
-> **実Discord未検証。** 本書の手順はスナップショット調査に基づく案であり、
-> βVM（専用Bot・専用DB・テストサーバー）で1つずつ確認しながら適用すること。
+> **適用済み（2026-12-11、βCT Ohitashi）。** 本書の手順で結線し、起動スモーク
+> （Gateway接続・コマンド同期・TTS非ロード・SIGTERM終了）まで確認済み。
+> VC入室・ダッキング実検証は未実施。差分は main.py / src/audio_mixer.py /
+> src/config.py / src/voice_connection.py / working/tsukemono/（voice_stub.py含む）。
+> 適用スクリプトは hidden_files/tsukemono/apply_integration.py。
 > 本番・課金（Stripe / billing / plan / boost / priority）・本番DB・デプロイには
 > 一切触らない。トークン等の秘密情報はVM側 `.env` のみに置き、コードや本書に書かない。
 

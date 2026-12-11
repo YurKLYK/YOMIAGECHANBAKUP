@@ -78,3 +78,43 @@ README-beta.md 参照。要点: β専用VM/ユーザー/鍵/Bot/DB、トーク�
 - discord.py内部API（`_hook`/`add_socket_listener`）依存箇所はアダプタ内に隔離済み。discord.py更新時はここだけ再検証すればよい。
 - 設定UI文言は locales 欠落問題と切り離してある（日本語直書き雛形）。i18nへ寄せる場合はキー追加が必要。
 - ロールバックはパッチ差し戻し＋パッケージ除去のみで可能（既存DB・課金に痕跡なし）。
+
+## 11. βCT（Ohitashi）結線・起動スモーク結果（2026-12-11夜、実測）
+
+状態更新: 上記「実Discord・βVMでは未検証」は以下で一部解消。VC入室・ダッキング実検証は未実施（次回セッション）。
+
+### 取得・転送
+- GitHubコネクタで branch `tsukemono-edition-beta`（commit 1e708f2）から `working/`＋`test-bot/` の176ファイル・4,312,879バイトを取得し、βCT `~/tsukemono/repo/` へ転送（CT側176ファイル確認）。`production-1/` は本番系のため取得対象外。秘密情報・DB・モデル・2MiB超ファイルは無く、除外は0件。
+- ローカル取得物: `hidden_files/tsukemono/repo-fetch/`（取得前原本は `repo-pristine/`、棚卸しは `inventory.json`、取得スクリプトは `fetch_repo.py`）。
+
+### 依存（CT venv `~/tsukemono/venv`、Python 3.11.2）
+- 導入: discord.py[voice]==2.7.1、discord-ext-voice_recv==0.5.3a181（既存gitピン、ラジオ開始機能維持のため）、PyNaCl==1.5.0、aiohttp==3.14.3、numpy==2.4.6、python-dotenv==1.2.3、yt-dlp==2026.8.19、requests==2.34.2（main.pyの通常モードimport互換のため残置。Tsukemonoモードではimportしない）、pytest==9.2.0（テスト用）。
+- 除外（未導入を確認）: voicevox-core、pyopenjtalk、torch、transformers、fugashi、unidic-lite、faster-whisper、gradio_client。
+- libopus はシステムにあり `discord.opus.load_opus` 成功を確認。
+
+### 結線（CT上・ローカル作業コピー共通、差分は repo-pristine との diff で把握可能）
+- `working/tsukemono/` パッケージ配置（`voice_stub.py` 新規追加）、`src/audio_mixer.py` をパッチ版に差し替え。
+- `main.py`: `YOMIAGE_TSUKEMONO`/`TSUKEMONO_EDITION` でモード判定（環境変数→.envファイルの順に確認）。Tsukemono時は gradio_client/requests と TTS系srcモジュール（voicevox_core_tts/lightweight_tts/voice_service/voice_message_transcriber/tts_cache）を import せず、TTSバックエンド4種を生成せず、話者選択肢は空、`voice_playback` は `TsukemonoVoicePlayback` スタブ（合成なし・intro音声のみenqueue・join音等の別経路は従来通り）、sync_cog/ccfolia_keys_cog を読み込まず、遅延案内音声の事前生成をスキップ。`on_message`/`on_voice_state_update` からダッキングマネージャへ結線し、`/tsukemono` 設定コマンドを追加。起動時に `assert_no_tts_loaded()` を通す。
+- `src/voice_connection.py`: 接続の単一チョークポイントで Tsukemono時 `self_deaf=False` を明示し、接続成功/再利用/移動後に attach コールバックを呼ぶ（全入室経路に効く）。
+- `src/config.py`: `YOMIAGE_ENV_FILE` を尊重し、トークン環境変数名 `DISCORD_TOKEN` をフォールバックとして受理（値は出力しない）。
+- 課金コード（plan_access/free_plan_grants/api_server等）は無変更。入室音（premium機能）は、βではBot管理者（既定の管理者ID）が設定する限り管理者プランで通る見込みで、課金緩和はしていない（非管理者のpremium制限は従来通り）。
+- 注意: リポジトリ内 `working/AGENTS.md` は通常作業を `migration-work/` で行う旨を定めるが、今回はβ結線の明示指示に基づき作業コピーの `working/` 直下へ適用した。本番Botの再起動は行っていない（βBotのスモーク起動のみ）。
+
+### テスト（CT上、実測）
+- Tsukemono単体29件: beta-src・repo内コピーとも全合格。
+- 既存テスト: `pytest tests --ignore=tests/test_congestion_policy.py` で **224 passed / 28 failed / 6 subtests passed**（141.5秒）。失敗は locales 欠落による `ui.xxxx` キー文字列 assert 不一致が主因（代表例で確認済み）で、既存失敗と同種。test_congestion_policy は cryptography/fastapi＋api_server.billing/config 欠落で収集エラー（既知）。前回221成功との差は収集範囲の違いによるもので、新規失敗は確認されなかった。
+
+### 起動スモーク（実Discord、βBot）
+- 2026-12-11 22:19:52 JST 起動 → Gateway接続（22:19:55）→ コマンド同期確認（global commands: menu / personal / setting / tsukemono / vote）→ 約87秒稼働 → SIGTERMで正常終了（restart_state保存ログあり）。
+- RSS 80,004 kB（約78MiB、6スレッド、待機時CPU 0.0%表示）。TTS系モジュールは import 時点でロード無し（guard通過、`loaded_tts_modules=[]`）。
+- 公式ラジオは β設定（OFFICIAL_RADIO_ENABLED=false）により無効化ログが出るが、これは想定通り。テストギルドへのメッセージ送信はしていない。
+- 未検証: VC入室、self_deaf=False の実挙動、OP5 SSRC学習、パケット検知、ダッキングの聞こえ方、音楽/ラジオ/環境音の実再生、複数VC、対象Bot退出時復帰、実VC時のCPU/メモリ。
+
+### 次回実Discord検証セッション手順
+1. βBotを起動する（CT上、`YOMIAGE_ENV_FILE=~/tsukemono/.env`、`YOMIAGE_RUNTIME_DIR=~/tsukemono/runtime`、`YOMIAGE_TSUKEMONO=1`、venvのpythonで `repo/working/main.py`。`python -u` 推奨＝printがバッファされない）。
+2. テストギルドで `/tsukemono` を開き、対象外部読み上げBotのIDと対象テキストチャンネルを設定する（管理者権限が必要）。
+3. ユーザーと外部読み上げBotが同じVCに入り、βBotを音楽/環境音モードで入室させる（self_deaf=False で入るため、Botのスピーカーミュートが解除された見た目になる点を確認）。
+4. テキストチャンネルへ通常文・長文・連続投稿を送り、外部Botの読み上げ中に音楽/環境音が下がり、終了後に滑らかに戻るか聞く。短い無音で戻らないか、連続投稿で暴れないかも確認。
+5. 外部Botを退出させ、音量が通常へ戻るか確認。βBot切断・再入室でも確認。
+6. ログ（`~/tsukemono/runtime/logs/yomiage.log`）で SSRC学習・パケット検知・フォールバック警告の有無を確認し、閾値（無音判定0.45秒等）と attack/release を一緒に微調整する。
+7. 可能なら複数VC同時接続で `ps`/cgroup のCPU・メモリを記録する。

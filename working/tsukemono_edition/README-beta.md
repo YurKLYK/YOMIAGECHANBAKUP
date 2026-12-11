@@ -1,7 +1,8 @@
 # Tsukemono Edition β 起動・停止（雛形）
 
-> 状態: ローカル実装＋単体テスト済み。実Discord・βVMでは未検証。
-> βVMのSSH情報・作業ディレクトリ・Botトークンは別途提供予定（未提供）。
+> 状態: βCT（Ohitashi、Debian 12/Python 3.11）へ結線し、実Discord起動スモーク済み
+> （2026-12-11、Gateway接続・コマンド同期・約87秒稼働・RSS約78MiB・SIGTERM正常終了）。
+> VC入室・ダッキング実検証は未実施。詳細は REPORT.md §11。
 > トークンはチャットやGitに書かず、βVM上の `.env` に直接入れること。
 
 ## 前提
@@ -28,7 +29,19 @@ TSUKEMONO_DB_PATH=/path/to/beta/tsukemono.db
 # Stripe / Control API / 共有DB は無効のままにする（test-bot構成に準拠）
 ```
 
-## 起動（統合後）
+## 起動（βCT実績）
+```bash
+cd ~/tsukemono/repo/working
+YOMIAGE_ENV_FILE=$HOME/tsukemono/.env \
+YOMIAGE_RUNTIME_DIR=$HOME/tsukemono/runtime \
+YOMIAGE_TSUKEMONO=1 \
+~/tsukemono/venv/bin/python -u main.py
+```
+.env には DISCORD_TOKEN（または DISCORD_ACCESS_TOKEN）、
+TSUKEMONO_EDITION=1、TSUKEMONO_DB_PATH、CONTROL_API_ENABLED=false、
+CCFOLIA_ENABLED=false、OFFICIAL_RADIO_ENABLED=false、RVC_DISABLED=true 等を置く（値はVM上のみ）。
+
+## 起動（統合後・一般形）
 1. `INTEGRATION.md` の手順で既存 `working/` へパッチを適用した作業コピーを用意。
 2. 起動前に TTS非ロード確認: `python3 -c "import tsukemono.guard as g; g.assert_no_tts_loaded()"`
    （Bot起動経路でも同じassertを通す。失敗したら起動しない）

@@ -16,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 
 PCM_FRAME_BYTES = 3840  # 20 ms of 48 kHz, stereo, signed 16-bit PCM.
+# Tsukemono: one read() frame is 20 ms; external-ducking ramps step per frame.
+_FRAME_SECONDS = 0.02
 _pcm_taps = {}
 _pcm_taps_lock = RLock()
 
@@ -90,6 +92,16 @@ class MusicSpeechMixer(discord.AudioSource):
         self._on_foreground_error = on_foreground_error
         self.guild_id = guild_id
         self._last_active_frame_at = None
+        # Tsukemono: external (other-bot) ducking state. Ratios multiply the
+        # normal gain; the *_ratio_current values ramp toward their targets
+        # one 20 ms frame at a time in read(). Inactive + ratio 1.0 = legacy.
+        self._external_ducking_active = False
+        self._external_music_ratio = 1.0
+        self._external_ambient_ratio = 1.0
+        self._external_music_ratio_current = 1.0
+        self._external_ambient_ratio_current = 1.0
+        self._external_attack_seconds = 0.15
+        self._external_release_seconds = 0.8
 
     def is_opus(self):
         return False
@@ -102,6 +114,85 @@ class MusicSpeechMixer(discord.AudioSource):
                 0.0, min(self.music_volume, float(ducking_volume))
             )
             self._music_gain = min(self._music_gain, self.music_volume)
+
+    # Tsukemono: external ducking API. Safe to call from the event-loop
+    # thread while read() runs on the Discord player thread (guarded by
+    # the existing _lock). No FFmpeg restart; playback position is kept.
+    def set_external_ducking(
+        self,
+        active,
+        *,
+        music_ratio=0.35,
+        ambient_ratio=0.32,
+        attack_seconds=0.15,
+        release_seconds=0.8,
+    ):
+        """Duck music/ambient for an external TTS bot speaking in this VC.
+
+        Ratios are multipliers (0..1) of the normal gain. ``active=False``
+        ramps back to ratio 1.0 over ``release_seconds``. Repeated calls
+        with the same values are harmless (the ramp just continues).
+        """
+        with self._lock:
+            self._external_ducking_active = bool(active)
+            self._external_music_ratio = max(0.0, min(1.0, float(music_ratio)))
+            self._external_ambient_ratio = max(0.0, min(1.0, float(ambient_ratio)))
+            self._external_attack_seconds = max(0.0, float(attack_seconds))
+            self._external_release_seconds = max(0.0, float(release_seconds))
+
+    def clear_external_ducking(self):
+        """Release external ducking, ramping back over the last release time."""
+        with self._lock:
+            self._external_ducking_active = False
+
+    @property
+    def external_ducking_active(self):
+        with self._lock:
+            return self._external_ducking_active
+
+    def _next_external_ratios(self):
+        # Tsukemono: advance the music/ambient ratios one frame toward
+        # their targets. The step is sized so a full 1.0 -> ratio (attack)
+        # or ratio -> 1.0 (release) transition takes the configured
+        # seconds; a mid-ramp reversal therefore finishes proportionally
+        # sooner. Returns (music_ratio, ambient_ratio) for this frame.
+        with self._lock:
+            if (
+                not self._external_ducking_active
+                and self._external_music_ratio_current == 1.0
+                and self._external_ambient_ratio_current == 1.0
+            ):
+                return 1.0, 1.0
+            current = []
+            for ratio, value in (
+                (self._external_music_ratio, self._external_music_ratio_current),
+                (self._external_ambient_ratio, self._external_ambient_ratio_current),
+            ):
+                target = ratio if self._external_ducking_active else 1.0
+                if value == target:
+                    current.append(value)
+                    continue
+                attacking = target < value
+                seconds = (
+                    self._external_attack_seconds
+                    if attacking
+                    else self._external_release_seconds
+                )
+                # Span of a full transition in this direction.
+                span = abs(1.0 - ratio)
+                if seconds <= 0.0 or span == 0.0:
+                    current.append(target)
+                    continue
+                step = span * _FRAME_SECONDS / seconds
+                if attacking:
+                    current.append(max(target, value - step))
+                else:
+                    current.append(min(target, value + step))
+            (
+                self._external_music_ratio_current,
+                self._external_ambient_ratio_current,
+            ) = current
+            return current[0], current[1]
 
     def performance_activity(self):
         """Nonblocking numeric state for optional telemetry; None means unavailable."""
@@ -348,8 +439,21 @@ class MusicSpeechMixer(discord.AudioSource):
         self._finish_source(*finished)
         return b""
 
-    def _next_music_gain(self, speech_active):
-        target = self.ducking_volume if speech_active else self.music_volume
+    def _next_music_gain(self, speech_active, external_music_ratio=1.0):
+        foreground_target = self.ducking_volume if speech_active else self.music_volume
+        # Tsukemono: external ducking targets music_volume * ratio. When
+        # both own-foreground and external ducking apply, take the lower
+        # target only -- never multiply the two duckings together.
+        external_target = self.music_volume * max(
+            0.0, min(1.0, float(external_music_ratio))
+        )
+        target = min(foreground_target, external_target)
+        if self._music_gain > target and external_target < foreground_target:
+            # Tsukemono: the external ratio is already ramped per frame,
+            # so track its target directly instead of lagging behind it
+            # with attack_step (matters when attack_seconds is very short).
+            self._music_gain = target
+            return self._music_gain
         step = self.attack_step if target < self._music_gain else self.release_step
         if self._music_gain < target:
             self._music_gain = min(target, self._music_gain + step)
@@ -406,13 +510,19 @@ class MusicSpeechMixer(discord.AudioSource):
                 logger.exception("ambient source read failed: guild=%s", self.guild_id)
                 self.clear_ambient(ambient_source)
                 performance_events.observe("ambient_errors", 1)
-        gain = self._next_music_gain(bool(speeches))
+        # Tsukemono: advance external-ducking ramps every frame, even
+        # while silent, so they track wall-clock time. The ambient
+        # engine still only self-ducks for own foreground speech
+        # (speech_active above); the external share is applied here as
+        # the ambient frame gain, not by also flagging speech_active.
+        external_music_ratio, external_ambient_ratio = self._next_external_ratios()
+        gain = self._next_music_gain(bool(speeches), external_music_ratio)
         if speeches or ambient:
             frames = [music, *speeches]
             gains = [gain, *([self.speech_volume] * len(speeches))]
             if ambient:
                 frames.append(ambient)
-                gains.append(1.0)
+                gains.append(external_ambient_ratio)  # Tsukemono: was 1.0
             frame = mix_pcm_frames(frames, gains)
         elif music:
             frame = music if gain == 1.0 else self._mix_pcm(music, b"", gain)
@@ -437,6 +547,10 @@ class MusicSpeechMixer(discord.AudioSource):
             if self._closed:
                 return
             self._closed = True
+            # Tsukemono: drop external-ducking state with the mixer.
+            self._external_ducking_active = False
+            self._external_music_ratio_current = 1.0
+            self._external_ambient_ratio_current = 1.0
         self.clear_background()
         self.clear_ambient()
         self.clear_foreground()
