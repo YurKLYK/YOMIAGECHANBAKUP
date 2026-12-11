@@ -1,0 +1,1148 @@
+"""Tsukemono Edition beta: discord.py wiring for external-bot ducking.
+
+実Discord未検証 (not verified against real Discord yet).
+---------------------------------------------------------
+This module was written against the discord.py 2.7.1 API surface and the
+research notes in ``research-speaking.md`` / ``research-repo.md``, but it
+has **not** been run against a real Discord guild, a real external TTS
+bot, or the beta VM. Everything below that touches a live voice
+connection must be re-checked there before it is trusted.
+
+Internal-API dependence (the fragile part)
+------------------------------------------
+discord.py has no public API for other members' speaking state, so
+packet-arrival detection hooks two non-public surfaces, defensively:
+
+* ``voice_client._connection.add_socket_listener(callback)`` -- raw UDP
+  packets from the voice socket reader thread. We only read the RTP
+  header SSRC (``tsukemono.packet.parse_rtp_ssrc``); payloads are never
+  decrypted, decoded, or stored. DAVE/E2EE encrypts the payload, not
+  the RTP header, so arrival detection is unaffected by it.
+* the voice websocket hook (``_connection.hook`` for future reconnects
+  and ``voice_client.ws._hook`` for the current connection) -- used to
+  learn ``user_id -> ssrc`` from OP5 Speaking payloads. OP5 is a
+  speaking-*mode* / SSRC-mapping notice, **not** a reliable
+  start/stop event, and this module never treats it as one.
+
+Either hook may change or vanish in a future discord.py release
+(pin 2.7.1). ``attach_voice_client`` therefore never raises: if the
+hooks are missing or registration fails it logs a warning and the
+guild falls back to message-based estimation only, which is the
+designed degradation path (see PLAN.md section 2).
+
+Other preconditions / notes
+---------------------------
+* The bot must join voice with ``self_deaf=False`` or Discord will not
+  send it other members' voice packets at all.
+* Only the configured target bot IDs' packets are acted on. Human
+  users' voice packets are ignored (SSRC filter), and human *text*
+  messages are what feeds duration estimation, because that is what
+  the external TTS bot reads aloud. Bot-authored messages (including
+  this bot's own) never feed estimation.
+* ``discord`` is imported lazily inside the UI factory functions, so
+  importing this module succeeds without discord.py installed. The
+  core ``tsukemono`` package (settings/controller/packet) is likewise
+  imported lazily / injectable, so unit tests can substitute fakes.
+* No database writes happen here: persistence is a caller-supplied
+  callback. No billing/Stripe/plan code is touched.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import time
+import re
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "TsukemonoDuckingManager",
+    "make_ducking_settings_view",
+    "ducking_settings_embed",
+    "parse_id_list",
+    "is_admin_interaction",
+]
+
+
+# ---------------------------------------------------------------------------
+# Small pure helpers (no discord needed)
+# ---------------------------------------------------------------------------
+
+_ID_RE = re.compile(r"\d{5,25}")
+
+
+def parse_id_list(text: str) -> tuple[int, ...]:
+    """Parse IDs from free text: comma/space/newline separated, or mentions.
+
+    Accepts raw snowflakes as well as ``<@123...>`` / ``<@!123...>`` /
+    ``<#123...>`` mention syntax. Duplicates are dropped, order kept.
+    Empty text yields ``()``.
+    """
+    seen: list[int] = []
+    for match in _ID_RE.findall(text or ""):
+        value = int(match)
+        if value not in seen:
+            seen.append(value)
+    return tuple(seen)
+
+
+def _clamp01(value: float) -> float:
+    return max(0.0, min(1.0, float(value)))
+
+
+def _settings_snapshot(settings: Any) -> Any:
+    """Comparable snapshot of a DuckingSettings, for change detection."""
+    to_dict = getattr(settings, "to_dict", None)
+    if callable(to_dict):
+        try:
+            return to_dict()
+        except Exception:
+            logger.exception("tsukemono: settings.to_dict() failed")
+    return settings
+
+
+def _default_controller_factory(settings: Any, on_gain_change: Callable) -> Any:
+    # Lazy import: keeps this module importable without the core package
+    # (and lets tests inject a fake factory instead).
+    from tsukemono.controller import GuildDuckingController
+
+    return GuildDuckingController(settings, on_gain_change)
+
+
+def _parse_rtp_ssrc(data: bytes):
+    from tsukemono.packet import parse_rtp_ssrc
+
+    return parse_rtp_ssrc(data)
+
+
+def _parse_speaking_payload(payload: dict):
+    from tsukemono.packet import parse_speaking_payload
+
+    return parse_speaking_payload(payload)
+
+
+# ---------------------------------------------------------------------------
+# Per-guild state
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _GuildState:
+    guild_id: int
+    settings: Any = None
+    settings_snapshot: Any = None
+    controller: Any = None
+    # SSRCs learned from OP5, keyed by target bot user_id.
+    ssrc_by_user: dict[int, int] = field(default_factory=dict)
+    # None = presence unknown (estimation allowed); otherwise the set of
+    # target bots currently known to be in a voice channel.
+    present_target_ids: set[int] | None = None
+    voice_client: Any = None
+    connection: Any = None
+    socket_listener: Callable | None = None
+    packet_detection_ok: bool = False
+    # Originals of the hooks we wrapped, for restoration on detach.
+    wrapped_connection_hook: Any = None
+    original_connection_hook: Any = None
+    wrapped_ws: Any = None
+    wrapped_ws_hook: Any = None
+    original_ws_hook: Any = None
+    warned_no_mixer_method: bool = False
+    last_gain_active: bool | None = None
+    # Event-driven controller ticking (see GuildDuckingController.tick).
+    tick_task: Any = None
+    wake_event: Any = None
+    loop: Any = None
+
+    @property
+    def target_ssrcs(self) -> set[int]:
+        return set(self.ssrc_by_user.values())
+
+
+# ---------------------------------------------------------------------------
+# Manager
+# ---------------------------------------------------------------------------
+
+
+class TsukemonoDuckingManager:
+    """Owns one GuildDuckingController per guild and wires Discord events.
+
+    Parameters are injected so ``main.py`` keeps ownership of settings
+    storage and mixer lookup:
+
+    * ``get_settings(guild_id) -> DuckingSettings | None``
+    * ``get_mixer(guild_id) -> MusicSpeechMixer | iterable | None`` --
+      the patched mixer(s) for that guild (music/radio/ambient may
+      live on more than one mixer instance), or None when nothing is
+      playing there.
+    * ``own_user_id`` -- this bot's user id, or a zero-arg callable
+      returning it (useful before login completes).
+    * ``controller_factory(settings, on_gain_change)`` -- override for
+      tests; defaults to ``tsukemono.controller.GuildDuckingController``.
+      Inject a factory here to preload persisted EMA stats.
+    * ``on_stats(guild_id, stats)`` -- optional persistence hook called
+      when a controller closes.
+
+    The controller is event-driven: this manager runs one asyncio task
+    per guild that calls ``controller.tick()`` at
+    ``controller.next_deadline()`` (no polling). It therefore needs a
+    running event loop when messages/voice events arrive, which is
+    always true inside discord.py handlers.
+
+    Event handlers are coroutines matching discord.py's signatures so
+    they can be called from the existing ``on_message`` /
+    ``on_voice_state_update`` handlers in main.py (preferred, avoids
+    double registration) or registered via ``register_listeners``.
+    """
+
+    def __init__(
+        self,
+        *,
+        get_settings: Callable[[int], Any],
+        get_mixer: Callable[[int], Any],
+        own_user_id: int | Callable[[], int | None] | None = None,
+        controller_factory: Callable | None = None,
+        on_stats: Callable[[int, Any], None] | None = None,
+    ) -> None:
+        self._get_settings = get_settings
+        self._get_mixer = get_mixer
+        self._own_user_id = own_user_id
+        self._controller_factory = controller_factory or _default_controller_factory
+        # Optional: persist controller.stats (EMA learning) when a
+        # controller is closed/rebuilt, e.g. TsukemonoStore.save_stats.
+        self._on_stats = on_stats
+        self._guilds: dict[int, _GuildState] = {}
+
+    # -- introspection ----------------------------------------------------
+
+    def _own_id(self) -> int | None:
+        value = self._own_user_id
+        if callable(value):
+            try:
+                value = value()
+            except Exception:
+                logger.exception("tsukemono: own_user_id callable failed")
+                return None
+        return int(value) if value else None
+
+    def controller_for(self, guild_id: int) -> Any:
+        state = self._guilds.get(int(guild_id))
+        return state.controller if state else None
+
+    def packet_detection_ok(self, guild_id: int) -> bool:
+        state = self._guilds.get(int(guild_id))
+        return bool(state and state.packet_detection_ok)
+
+    # -- controller lifecycle ---------------------------------------------
+
+    def _state_for(self, guild_id: int) -> _GuildState:
+        guild_id = int(guild_id)
+        state = self._guilds.get(guild_id)
+        if state is None:
+            state = _GuildState(guild_id=guild_id)
+            self._guilds[guild_id] = state
+        return state
+
+    def _load_settings(self, guild_id: int) -> Any:
+        try:
+            return self._get_settings(int(guild_id))
+        except Exception:
+            logger.exception("tsukemono: get_settings failed guild=%s", guild_id)
+            return None
+
+    @staticmethod
+    def _settings_usable(settings: Any) -> bool:
+        return bool(
+            settings is not None
+            and getattr(settings, "enabled", False)
+            and getattr(settings, "target_bot_ids", ())
+        )
+
+    def ensure_controller(self, guild_id: int) -> Any:
+        """Create/refresh the guild controller from current settings.
+
+        Returns the controller, or None when ducking is disabled or no
+        target bot is configured. If settings changed since the
+        controller was built it is closed and rebuilt (the core API has
+        no in-place update); learned EMA stats therefore reset on a
+        settings change unless the core persists them itself.
+        """
+        state = self._state_for(guild_id)
+        settings = self._load_settings(guild_id)
+        if not self._settings_usable(settings):
+            if state.controller is not None:
+                self._close_controller(state)
+            state.settings = settings
+            state.settings_snapshot = _settings_snapshot(settings)
+            return None
+        snapshot = _settings_snapshot(settings)
+        if state.controller is not None and snapshot == state.settings_snapshot:
+            state.settings = settings
+            return state.controller
+        if state.controller is not None:
+            self._close_controller(state)
+        state.settings = settings
+        state.settings_snapshot = snapshot
+
+        def on_gain_change(music_ratio, ambient_ratio, active, _gid=state.guild_id):
+            self._apply_gain(_gid, music_ratio, ambient_ratio, active)
+
+        try:
+            state.controller = self._controller_factory(settings, on_gain_change)
+        except Exception:
+            logger.exception(
+                "tsukemono: controller creation failed guild=%s", guild_id
+            )
+            state.controller = None
+        return state.controller
+
+    def refresh_guild(self, guild_id: int) -> None:
+        """Call after settings are saved from the settings UI."""
+        self.ensure_controller(guild_id)
+
+    # -- controller ticking -------------------------------------------------
+
+    def _ensure_tick_task(self, state: _GuildState) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # no loop (sync test harness): caller drives tick()
+        state.loop = loop
+        if state.wake_event is None:
+            state.wake_event = asyncio.Event()
+        if state.tick_task is None or state.tick_task.done():
+            state.tick_task = loop.create_task(
+                self._tick_loop(state), name=f"tsukemono-tick-{state.guild_id}"
+            )
+        state.wake_event.set()
+
+    def _wake_tick(self, state: _GuildState, *, from_thread: bool = False) -> None:
+        event, loop = state.wake_event, state.loop
+        if event is None or loop is None:
+            return
+        if from_thread:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                pass  # loop closed during shutdown
+        else:
+            event.set()
+
+    def _stop_tick_task(self, state: _GuildState) -> None:
+        task, state.tick_task = state.tick_task, None
+        if task is not None and not task.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if task is not current:
+                task.cancel()
+
+    async def _tick_loop(self, state: _GuildState) -> None:
+        try:
+            while self._guilds.get(state.guild_id) is state:
+                controller = state.controller
+                if controller is None:
+                    return
+                deadline = None
+                next_deadline = getattr(controller, "next_deadline", None)
+                if callable(next_deadline):
+                    try:
+                        deadline = next_deadline()
+                    except Exception:
+                        logger.exception(
+                            "tsukemono: next_deadline failed guild=%s",
+                            state.guild_id,
+                        )
+                timeout = (
+                    None
+                    if deadline is None
+                    else max(0.0, float(deadline) - time.monotonic())
+                )
+                state.wake_event.clear()
+                try:
+                    await asyncio.wait_for(state.wake_event.wait(), timeout)
+                    continue  # woken by a new event: recompute deadline
+                except asyncio.TimeoutError:
+                    pass
+                tick = getattr(controller, "tick", None)
+                if callable(tick):
+                    try:
+                        tick()
+                    except Exception:
+                        logger.exception(
+                            "tsukemono: controller.tick failed guild=%s",
+                            state.guild_id,
+                        )
+                # Guard against a controller whose deadline never
+                # advances turning this into a busy loop.
+                await asyncio.sleep(0.01)
+        except asyncio.CancelledError:
+            raise
+
+    def _close_controller(self, state: _GuildState) -> None:
+        self._stop_tick_task(state)
+        controller, state.controller = state.controller, None
+        if controller is not None and self._on_stats is not None:
+            stats = getattr(controller, "stats", None)
+            if stats is not None:
+                try:
+                    self._on_stats(state.guild_id, stats)
+                except Exception:
+                    logger.exception(
+                        "tsukemono: on_stats failed guild=%s", state.guild_id
+                    )
+        if controller is not None:
+            try:
+                controller.close()
+            except Exception:
+                logger.exception(
+                    "tsukemono: controller.close failed guild=%s", state.guild_id
+                )
+        self._clear_mixer_ducking(state.guild_id)
+
+    def close_guild(self, guild_id: int) -> None:
+        """Full teardown for one guild (own bot left / disconnected)."""
+        state = self._guilds.pop(int(guild_id), None)
+        if state is None:
+            self._clear_mixer_ducking(int(guild_id))
+            return
+        self._detach_voice_client(state)
+        if state.controller is not None:
+            self._close_controller(state)
+        else:
+            self._clear_mixer_ducking(state.guild_id)
+
+    def close_all(self) -> None:
+        for guild_id in list(self._guilds):
+            self.close_guild(guild_id)
+
+    # -- mixer application --------------------------------------------------
+
+    def _mixers(self, guild_id: int) -> list:
+        try:
+            result = self._get_mixer(int(guild_id))
+        except Exception:
+            logger.exception("tsukemono: get_mixer failed guild=%s", guild_id)
+            return []
+        if result is None:
+            return []
+        if isinstance(result, (list, tuple, set)):
+            return [m for m in result if m is not None]
+        return [result]
+
+    def _apply_gain(self, guild_id, music_ratio, ambient_ratio, active) -> None:
+        """Controller callback -> patched mixer. Never raises.
+
+        The controller is expected to emit *target* ratios on
+        transitions; the mixer's own per-frame ramp (attack/release
+        seconds from settings) smooths them. On release we pass the
+        settings' duck ratios rather than whatever ratio the callback
+        carries, because the mixer derives its release ramp span from
+        the stored ratio -- passing 1.0 there would snap back instantly.
+        """
+        state = self._guilds.get(int(guild_id))
+        if state is not None:
+            state.last_gain_active = bool(active)
+        settings = state.settings if state else self._load_settings(guild_id)
+        mixers = self._mixers(guild_id)
+        if not mixers:
+            logger.debug("tsukemono: no mixer guild=%s (ducking skipped)", guild_id)
+            return
+        if active:
+            music = _clamp01(music_ratio)
+            ambient = _clamp01(ambient_ratio)
+        else:
+            music = _clamp01(getattr(settings, "music_duck_ratio", music_ratio))
+            ambient = _clamp01(getattr(settings, "ambient_duck_ratio", ambient_ratio))
+        for mixer in mixers:
+            set_ducking = getattr(mixer, "set_external_ducking", None)
+            if not callable(set_ducking):
+                if state is not None and not state.warned_no_mixer_method:
+                    state.warned_no_mixer_method = True
+                    logger.warning(
+                        "tsukemono: mixer guild=%s has no "
+                        "set_external_ducking (unpatched audio_mixer?); "
+                        "ducking disabled there",
+                        guild_id,
+                    )
+                continue
+            try:
+                set_ducking(
+                    bool(active),
+                    music_ratio=music,
+                    ambient_ratio=ambient,
+                    attack_seconds=float(getattr(settings, "attack_seconds", 0.15)),
+                    release_seconds=float(getattr(settings, "release_seconds", 0.8)),
+                )
+            except Exception:
+                logger.exception(
+                    "tsukemono: set_external_ducking failed guild=%s", guild_id
+                )
+
+    def _clear_mixer_ducking(self, guild_id: int) -> None:
+        for mixer in self._mixers(guild_id):
+            clear = getattr(mixer, "clear_external_ducking", None)
+            if callable(clear):
+                try:
+                    clear()
+                except Exception:
+                    logger.exception(
+                        "tsukemono: clear_external_ducking failed guild=%s",
+                        guild_id,
+                    )
+
+    # -- message estimation -------------------------------------------------
+
+    async def on_message(self, message: Any) -> bool:
+        """Feed a text message to duration estimation. Returns True if used.
+
+        Filters: guild messages only; configured text channels only
+        (empty setting = all channels); bot authors excluded (self,
+        target bots, and every other bot -- their messages are not what
+        gets read aloud, and this also prevents feedback loops); empty
+        content excluded. Human voice is never used anywhere.
+        """
+        guild = getattr(message, "guild", None)
+        if guild is None:
+            return False
+        guild_id = int(guild.id)
+        author = getattr(message, "author", None)
+        if author is None or getattr(author, "bot", False):
+            return False
+        if self._own_id() is not None and int(author.id) == self._own_id():
+            return False
+        # Only ordinary messages / replies are read aloud; join notices,
+        # pins, etc. are system messages. discord.MessageType values:
+        # default=0, reply=19. Checked by value to avoid importing discord.
+        msg_type = getattr(message, "type", None)
+        type_value = getattr(msg_type, "value", msg_type)
+        if type_value is not None and type_value not in (0, 19):
+            return False
+        content = getattr(message, "content", "") or ""
+        if not content.strip():
+            return False
+        controller = self.ensure_controller(guild_id)
+        if controller is None:
+            return False
+        state = self._guilds[guild_id]
+        channel_ids = tuple(getattr(state.settings, "text_channel_ids", ()) or ())
+        channel = getattr(message, "channel", None)
+        if channel_ids and (channel is None or int(channel.id) not in channel_ids):
+            return False
+        if state.present_target_ids is not None and not state.present_target_ids:
+            # We know no target bot is in voice; nothing will be read.
+            return False
+        try:
+            controller.handle_message(content)
+            self._ensure_tick_task(state)
+        except Exception:
+            logger.exception(
+                "tsukemono: controller.handle_message failed guild=%s", guild_id
+            )
+            return False
+        return True
+
+    # -- voice state ----------------------------------------------------------
+
+    async def on_voice_state_update(self, member: Any, before: Any, after: Any) -> None:
+        """Track target-bot presence; tear down when this bot disconnects."""
+        guild = getattr(member, "guild", None)
+        if guild is None:
+            return
+        guild_id = int(guild.id)
+        member_id = int(member.id)
+        before_channel = getattr(before, "channel", None)
+        after_channel = getattr(after, "channel", None)
+
+        own_id = self._own_id()
+        me = getattr(guild, "me", None)
+        is_self = (own_id is not None and member_id == own_id) or (
+            me is not None and member_id == int(me.id)
+        )
+        if is_self:
+            if after_channel is None and before_channel is not None:
+                self.close_guild(guild_id)
+            return
+
+        state = self._guilds.get(guild_id)
+        settings = state.settings if state and state.settings else self._load_settings(guild_id)
+        target_ids = tuple(getattr(settings, "target_bot_ids", ()) or ())
+        if member_id not in target_ids:
+            return  # humans and unrelated bots: not tracked, by design
+        state = self._state_for(guild_id)
+        if state.present_target_ids is None:
+            state.present_target_ids = set()
+        if after_channel is not None:
+            state.present_target_ids.add(member_id)
+            return
+        # Target bot left voice.
+        state.present_target_ids.discard(member_id)
+        state.ssrc_by_user.pop(member_id, None)
+        if not state.present_target_ids and state.controller is not None:
+            try:
+                state.controller.handle_external_bot_left()
+                self._wake_tick(state)
+            except Exception:
+                logger.exception(
+                    "tsukemono: handle_external_bot_left failed guild=%s", guild_id
+                )
+            # Belt and braces: if the controller did not emit a release
+            # callback, do not leave the mixer ducked forever.
+            if state.last_gain_active:
+                self._clear_mixer_ducking(guild_id)
+
+    # -- packet detection wiring (internal discord.py APIs, defensive) -------
+
+    def attach_voice_client(self, guild_id: int, voice_client: Any) -> bool:
+        """Hook OP5 + UDP packet arrival for this guild's voice client.
+
+        Returns True when packet detection was installed. On any
+        failure logs a warning and returns False; estimation-only
+        ducking keeps working. Call after connecting (and after every
+        reconnect / channel move) with ``self_deaf=False``.
+        """
+        guild_id = int(guild_id)
+        state = self._state_for(guild_id)
+        if state.voice_client is voice_client and state.packet_detection_ok:
+            return True
+        self._detach_voice_client(state)
+        state.voice_client = voice_client
+        self.ensure_controller(guild_id)
+        self._scan_voice_members(state, voice_client)
+        self._warn_if_self_deaf(state, voice_client)
+        try:
+            connection = getattr(voice_client, "_connection", None)
+            add_listener = getattr(connection, "add_socket_listener", None)
+            if connection is None or not callable(add_listener):
+                raise AttributeError("voice_client._connection.add_socket_listener missing")
+
+            def socket_listener(data: bytes, _gid=guild_id) -> None:
+                # Runs on discord.py's socket-reader thread. Keep it
+                # tiny: header SSRC check only, no payload retention.
+                try:
+                    st = self._guilds.get(_gid)
+                    if st is None or st.controller is None or not st.ssrc_by_user:
+                        return
+                    ssrc = _parse_rtp_ssrc(data)
+                    if ssrc is not None and ssrc in st.target_ssrcs:
+                        was_active = bool(getattr(st.controller, "active", False))
+                        st.controller.handle_packet()
+                        # While already ducking, the scheduled tick
+                        # recomputes from the latest packet, so only
+                        # wake the loop on the idle -> speaking edge
+                        # (avoids 50 wakeups/sec from this thread).
+                        if not was_active:
+                            self._wake_tick(st, from_thread=True)
+                except Exception:
+                    logger.debug(
+                        "tsukemono: socket listener error guild=%s",
+                        _gid,
+                        exc_info=True,
+                    )
+
+            add_listener(socket_listener)
+            state.connection = connection
+            state.socket_listener = socket_listener
+            self._install_speaking_hook(state, voice_client, connection)
+            state.packet_detection_ok = True
+            logger.info(
+                "tsukemono: packet detection attached guild=%s", guild_id
+            )
+            return True
+        except Exception:
+            state.packet_detection_ok = False
+            state.socket_listener = None
+            state.connection = None
+            logger.warning(
+                "tsukemono: packet detection unavailable guild=%s; "
+                "falling back to message estimation only",
+                guild_id,
+                exc_info=True,
+            )
+            return False
+
+    def detach_voice_client(self, guild_id: int) -> None:
+        state = self._guilds.get(int(guild_id))
+        if state is not None:
+            self._detach_voice_client(state)
+
+    def _detach_voice_client(self, state: _GuildState) -> None:
+        if state.connection is not None and state.socket_listener is not None:
+            remove = getattr(state.connection, "remove_socket_listener", None)
+            if callable(remove):
+                try:
+                    remove(state.socket_listener)
+                except Exception:
+                    logger.debug(
+                        "tsukemono: remove_socket_listener failed guild=%s",
+                        state.guild_id,
+                        exc_info=True,
+                    )
+        # Restore hooks only if ours are still the installed ones.
+        try:
+            if (
+                state.connection is not None
+                and getattr(state.connection, "hook", None)
+                is state.wrapped_connection_hook
+            ):
+                state.connection.hook = state.original_connection_hook
+        except Exception:
+            logger.debug("tsukemono: hook restore failed", exc_info=True)
+        try:
+            if (
+                state.wrapped_ws is not None
+                and getattr(state.wrapped_ws, "_hook", None) is state.wrapped_ws_hook
+            ):
+                state.wrapped_ws._hook = state.original_ws_hook
+        except Exception:
+            logger.debug("tsukemono: ws hook restore failed", exc_info=True)
+        state.voice_client = None
+        state.connection = None
+        state.socket_listener = None
+        state.packet_detection_ok = False
+        state.wrapped_connection_hook = None
+        state.original_connection_hook = None
+        state.wrapped_ws = None
+        state.wrapped_ws_hook = None
+        state.original_ws_hook = None
+        state.ssrc_by_user.clear()
+
+    def _install_speaking_hook(self, state: _GuildState, voice_client, connection) -> None:
+        """Wrap the voice-ws hook to learn target SSRCs from OP5.
+
+        Both ``connection.hook`` (used when the websocket is rebuilt on
+        reconnect) and the live ``voice_client.ws._hook`` are wrapped;
+        each path then calls our hook exactly once per message.
+        """
+        guild_id = state.guild_id
+
+        def make_hook(original):
+            async def hook(ws, msg):
+                try:
+                    self._handle_voice_gateway_message(guild_id, msg)
+                except Exception:
+                    logger.debug(
+                        "tsukemono: voice gateway hook error guild=%s",
+                        guild_id,
+                        exc_info=True,
+                    )
+                if callable(original):
+                    result = original(ws, msg)
+                    if inspect.isawaitable(result):
+                        await result
+
+            hook._tsukemono_wrapped = True  # type: ignore[attr-defined]
+            return hook
+
+        original_connection_hook = getattr(connection, "hook", None)
+        if not getattr(original_connection_hook, "_tsukemono_wrapped", False):
+            wrapped = make_hook(original_connection_hook)
+            connection.hook = wrapped
+            state.original_connection_hook = original_connection_hook
+            state.wrapped_connection_hook = wrapped
+        ws = getattr(voice_client, "ws", None)
+        if ws is not None and hasattr(ws, "_hook"):
+            original_ws_hook = ws._hook
+            if not getattr(original_ws_hook, "_tsukemono_wrapped", False):
+                wrapped_ws = make_hook(original_ws_hook)
+                ws._hook = wrapped_ws
+                state.wrapped_ws = ws
+                state.original_ws_hook = original_ws_hook
+                state.wrapped_ws_hook = wrapped_ws
+
+    def _handle_voice_gateway_message(self, guild_id: int, msg: Any) -> None:
+        if not isinstance(msg, dict):
+            return
+        op = msg.get("op")
+        state = self._guilds.get(int(guild_id))
+        if state is None:
+            return
+        if op == 5:  # Speaking: SSRC mapping only, not start/stop.
+            parsed = _parse_speaking_payload(msg)
+            if parsed is None:
+                return
+            user_id, ssrc = parsed
+            target_ids = tuple(
+                getattr(state.settings, "target_bot_ids", ()) or ()
+            )
+            if user_id in target_ids:
+                if state.ssrc_by_user.get(user_id) != ssrc:
+                    logger.info(
+                        "tsukemono: learned target SSRC guild=%s user=%s",
+                        guild_id,
+                        user_id,
+                    )
+                state.ssrc_by_user[user_id] = ssrc
+                if state.present_target_ids is None:
+                    state.present_target_ids = set()
+                state.present_target_ids.add(user_id)
+        elif op == 13:  # Client Disconnect (defensive; unverified live).
+            data = msg.get("d") or {}
+            try:
+                user_id = int(data.get("user_id"))
+            except (TypeError, ValueError):
+                return
+            state.ssrc_by_user.pop(user_id, None)
+
+    def _scan_voice_members(self, state: _GuildState, voice_client: Any) -> None:
+        """Seed target presence from the channel we just joined."""
+        try:
+            channel = getattr(voice_client, "channel", None)
+            members = getattr(channel, "members", None) if channel else None
+            if members is None:
+                return
+            target_ids = set(
+                getattr(state.settings, "target_bot_ids", ()) or ()
+            )
+            state.present_target_ids = {
+                int(m.id) for m in members if int(m.id) in target_ids
+            }
+        except Exception:
+            logger.debug("tsukemono: voice member scan failed", exc_info=True)
+
+    def _warn_if_self_deaf(self, state: _GuildState, voice_client: Any) -> None:
+        try:
+            guild = getattr(voice_client, "guild", None)
+            me = getattr(guild, "me", None) if guild else None
+            voice = getattr(me, "voice", None) if me else None
+            if voice is not None and getattr(voice, "self_deaf", False):
+                logger.warning(
+                    "tsukemono: guild=%s joined self_deaf=True; Discord "
+                    "will not send other members' packets, so packet "
+                    "detection cannot work (estimation only). Join with "
+                    "self_deaf=False.",
+                    state.guild_id,
+                )
+        except Exception:
+            logger.debug("tsukemono: self_deaf check failed", exc_info=True)
+
+    # -- optional listener registration ---------------------------------------
+
+    def register_listeners(self, bot: Any) -> None:
+        """Register on a commands.Bot via add_listener.
+
+        Prefer calling ``on_message`` / ``on_voice_state_update`` from
+        main.py's existing handlers instead; registering both ways
+        would double-feed estimation.
+        """
+        bot.add_listener(self.on_message, "on_message")
+        bot.add_listener(self.on_voice_state_update, "on_voice_state_update")
+
+
+# ---------------------------------------------------------------------------
+# Settings UI (discord.ui View/Modal; discord imported lazily)
+#
+# Shape follows the existing aggregated /setting panel: one View with
+# buttons, each opening a small Modal. Persistence is injected via
+# save_settings(guild_id, settings) (sync or async); this module never
+# writes to a database. All interactions require administrator.
+# ---------------------------------------------------------------------------
+
+
+def is_admin_interaction(interaction: Any) -> bool:
+    user = getattr(interaction, "user", None)
+    perms = getattr(user, "guild_permissions", None)
+    return bool(perms is not None and getattr(perms, "administrator", False))
+
+
+def ducking_settings_embed(settings: Any):
+    """Summary embed for the settings view (requires discord.py)."""
+    import discord
+
+    def ids(values) -> str:
+        values = tuple(values or ())
+        return ", ".join(str(v) for v in values) if values else "（未設定）"
+
+    embed = discord.Embed(
+        title="読み上げちゃん Tsukemono Edition β — 外部Botダッキング設定",
+        description=(
+            "他Botの読み上げ中に音楽・環境音を下げる設定です。"
+            "対象Botと読み上げチャンネルを指定してください。"
+        ),
+    )
+    embed.add_field(name="有効", value="ON" if settings.enabled else "OFF")
+    embed.add_field(name="対象Bot ID", value=ids(settings.target_bot_ids))
+    channels = ids(settings.text_channel_ids)
+    embed.add_field(
+        name="対象チャンネル ID",
+        value=channels if settings.text_channel_ids else "全チャンネル",
+    )
+    embed.add_field(
+        name="推定速度 / 開始遅延",
+        value=f"{settings.base_chars_per_second:g} 文字/秒 / {settings.start_delay_seconds:g} 秒",
+    )
+    embed.add_field(
+        name="ダッキング量（音楽 / 環境音）",
+        value=(
+            f"{settings.music_duck_ratio * 100:g}% / "
+            f"{settings.ambient_duck_ratio * 100:g}%"
+        ),
+    )
+    embed.add_field(
+        name="attack / release",
+        value=f"{settings.attack_seconds:g} 秒 / {settings.release_seconds:g} 秒",
+    )
+    embed.add_field(
+        name="無音判定 / 余裕時間",
+        value=(
+            f"{settings.silence_threshold_seconds:g} 秒 / "
+            f"{settings.end_margin_seconds:g} 秒"
+        ),
+    )
+    embed.add_field(
+        name="自動補正", value="ON" if settings.auto_correction else "OFF"
+    )
+    return embed
+
+
+def make_ducking_settings_view(
+    *,
+    guild_id: int,
+    settings: Any,
+    save_settings: Callable[[int, Any], Any],
+    on_settings_changed: Callable[[int, Any], Any] | None = None,
+    timeout: float = 300.0,
+):
+    """Build the /setting sub-view for Tsukemono ducking (needs discord.py).
+
+    ``save_settings(guild_id, new_settings)`` persists (sync or async).
+    ``on_settings_changed`` typically calls
+    ``manager.refresh_guild(guild_id)``. Reset restores numeric
+    defaults but keeps target bot / channel IDs so the feature does
+    not silently unconfigure itself.
+    """
+    import discord
+
+    async def _persist(view, interaction, new_settings) -> bool:
+        if not is_admin_interaction(interaction):
+            await interaction.response.send_message(
+                "管理者権限が必要です。", ephemeral=True
+            )
+            return False
+        try:
+            result = save_settings(int(guild_id), new_settings)
+            if inspect.isawaitable(result):
+                await result
+            if on_settings_changed is not None:
+                result = on_settings_changed(int(guild_id), new_settings)
+                if inspect.isawaitable(result):
+                    await result
+        except Exception:
+            logger.exception(
+                "tsukemono: saving settings failed guild=%s", guild_id
+            )
+            await interaction.response.send_message(
+                "設定の保存に失敗しました。ログを確認してください。",
+                ephemeral=True,
+            )
+            return False
+        view.settings = new_settings
+        return True
+
+    def _float_field(label, value, *, max_length=12):
+        return discord.ui.TextInput(
+            label=label,
+            default=f"{value:g}",
+            required=True,
+            max_length=max_length,
+        )
+
+    class _BaseModal(discord.ui.Modal):
+        def __init__(self, view, title):
+            super().__init__(title=title)
+            self._view = view
+
+        async def _apply(self, interaction, **changes):
+            new_settings = replace(self._view.settings, **changes)
+            if await _persist(self._view, interaction, new_settings):
+                await interaction.response.edit_message(
+                    embed=ducking_settings_embed(new_settings), view=self._view
+                )
+
+        async def on_error(self, interaction, error):  # noqa: D102
+            logger.exception("tsukemono: settings modal error", exc_info=error)
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "入力を確認してください（数値の形式など）。", ephemeral=True
+                )
+
+    class TargetBotsModal(_BaseModal):
+        def __init__(self, view):
+            super().__init__(view, "対象Botの設定")
+            self.ids = discord.ui.TextInput(
+                label="対象BotのID（カンマ区切り、メンション可）",
+                default=", ".join(str(v) for v in view.settings.target_bot_ids),
+                required=True,
+                max_length=500,
+                style=discord.TextStyle.paragraph,
+            )
+            self.add_item(self.ids)
+
+        async def on_submit(self, interaction):
+            await self._apply(
+                interaction, target_bot_ids=parse_id_list(self.ids.value)
+            )
+
+    class ChannelsModal(_BaseModal):
+        def __init__(self, view):
+            super().__init__(view, "対象チャンネルの設定")
+            self.ids = discord.ui.TextInput(
+                label="読み上げ対象チャンネルID（空欄=全チャンネル）",
+                default=", ".join(str(v) for v in view.settings.text_channel_ids),
+                required=False,
+                max_length=500,
+                style=discord.TextStyle.paragraph,
+            )
+            self.add_item(self.ids)
+
+        async def on_submit(self, interaction):
+            await self._apply(
+                interaction, text_channel_ids=parse_id_list(self.ids.value)
+            )
+
+    class EstimationModal(_BaseModal):
+        def __init__(self, view):
+            super().__init__(view, "推定速度・開始遅延")
+            s = view.settings
+            self.cps = _float_field("推定速度（文字/秒）", s.base_chars_per_second)
+            self.delay = _float_field("開始遅延（秒）", s.start_delay_seconds)
+            self.add_item(self.cps)
+            self.add_item(self.delay)
+
+        async def on_submit(self, interaction):
+            await self._apply(
+                interaction,
+                base_chars_per_second=float(self.cps.value),
+                start_delay_seconds=float(self.delay.value),
+            )
+
+    class DuckAmountModal(_BaseModal):
+        def __init__(self, view):
+            super().__init__(view, "ダッキング量")
+            s = view.settings
+            self.music = _float_field(
+                "音楽を何%まで下げるか", s.music_duck_ratio * 100
+            )
+            self.ambient = _float_field(
+                "環境音を何%まで下げるか", s.ambient_duck_ratio * 100
+            )
+            self.add_item(self.music)
+            self.add_item(self.ambient)
+
+        async def on_submit(self, interaction):
+            await self._apply(
+                interaction,
+                music_duck_ratio=float(self.music.value) / 100.0,
+                ambient_duck_ratio=float(self.ambient.value) / 100.0,
+            )
+
+    class RampModal(_BaseModal):
+        def __init__(self, view):
+            super().__init__(view, "attack / release")
+            s = view.settings
+            self.attack = _float_field("attack（下げる速さ・秒）", s.attack_seconds)
+            self.release = _float_field(
+                "release（戻す速さ・秒）", s.release_seconds
+            )
+            self.add_item(self.attack)
+            self.add_item(self.release)
+
+        async def on_submit(self, interaction):
+            await self._apply(
+                interaction,
+                attack_seconds=float(self.attack.value),
+                release_seconds=float(self.release.value),
+            )
+
+    class SilenceModal(_BaseModal):
+        def __init__(self, view):
+            super().__init__(view, "無音判定・余裕時間")
+            s = view.settings
+            self.silence = _float_field(
+                "無音判定（秒）", s.silence_threshold_seconds
+            )
+            self.margin = _float_field("余裕時間（秒）", s.end_margin_seconds)
+            self.add_item(self.silence)
+            self.add_item(self.margin)
+
+        async def on_submit(self, interaction):
+            await self._apply(
+                interaction,
+                silence_threshold_seconds=float(self.silence.value),
+                end_margin_seconds=float(self.margin.value),
+            )
+
+    class DuckingSettingsView(discord.ui.View):
+        def __init__(self):
+            super().__init__(timeout=timeout)
+            self.settings = settings
+
+        async def interaction_check(self, interaction) -> bool:
+            if is_admin_interaction(interaction):
+                return True
+            await interaction.response.send_message(
+                "管理者権限が必要です。", ephemeral=True
+            )
+            return False
+
+        async def _toggle(self, interaction, field_name):
+            new_settings = replace(
+                self.settings, **{field_name: not getattr(self.settings, field_name)}
+            )
+            if await _persist(self, interaction, new_settings):
+                await interaction.response.edit_message(
+                    embed=ducking_settings_embed(new_settings), view=self
+                )
+
+        @discord.ui.button(label="有効/無効", style=discord.ButtonStyle.primary, row=0)
+        async def toggle_enabled(self, interaction, button):
+            await self._toggle(interaction, "enabled")
+
+        @discord.ui.button(label="自動補正 ON/OFF", style=discord.ButtonStyle.primary, row=0)
+        async def toggle_auto(self, interaction, button):
+            await self._toggle(interaction, "auto_correction")
+
+        @discord.ui.button(label="対象Bot", style=discord.ButtonStyle.secondary, row=1)
+        async def edit_targets(self, interaction, button):
+            await interaction.response.send_modal(TargetBotsModal(self))
+
+        @discord.ui.button(label="対象チャンネル", style=discord.ButtonStyle.secondary, row=1)
+        async def edit_channels(self, interaction, button):
+            await interaction.response.send_modal(ChannelsModal(self))
+
+        @discord.ui.button(label="速度・遅延", style=discord.ButtonStyle.secondary, row=2)
+        async def edit_estimation(self, interaction, button):
+            await interaction.response.send_modal(EstimationModal(self))
+
+        @discord.ui.button(label="ダッキング量", style=discord.ButtonStyle.secondary, row=2)
+        async def edit_amount(self, interaction, button):
+            await interaction.response.send_modal(DuckAmountModal(self))
+
+        @discord.ui.button(label="attack/release", style=discord.ButtonStyle.secondary, row=3)
+        async def edit_ramp(self, interaction, button):
+            await interaction.response.send_modal(RampModal(self))
+
+        @discord.ui.button(label="無音判定・余裕", style=discord.ButtonStyle.secondary, row=3)
+        async def edit_silence(self, interaction, button):
+            await interaction.response.send_modal(SilenceModal(self))
+
+        @discord.ui.button(label="数値をリセット", style=discord.ButtonStyle.danger, row=4)
+        async def reset(self, interaction, button):
+            # Defaults for numeric/toggle fields; keep target/channel IDs.
+            defaults = type(self.settings)()
+            new_settings = replace(
+                defaults,
+                target_bot_ids=self.settings.target_bot_ids,
+                text_channel_ids=self.settings.text_channel_ids,
+            )
+            if await _persist(self, interaction, new_settings):
+                await interaction.response.edit_message(
+                    embed=ducking_settings_embed(new_settings), view=self
+                )
+
+    return DuckingSettingsView()

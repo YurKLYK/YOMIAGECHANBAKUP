@@ -38,6 +38,8 @@ def create_settings_view(
     request_global_dictionary=None,
     client=None,
     radio_manager=None,
+    congestion_observer=None,
+    application_id=None,
 ) -> discord.ui.View:
     """依存するDBと権限判定を共有する設定用 View 群を組み立てる。"""
     # 古い main.py のホットリロードでは、実体の PlanAccessStore ではなく

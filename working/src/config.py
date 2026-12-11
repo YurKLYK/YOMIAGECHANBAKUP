@@ -62,12 +62,20 @@ class Config:
     hourly_chime_timezone = "Asia/Tokyo"
 
     def __init__(self):
-        load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+        _env_file = os.getenv("YOMIAGE_ENV_FILE", "").strip()
+        load_dotenv(
+            Path(_env_file)
+            if _env_file
+            else Path(__file__).resolve().parent.parent / ".env"
+        )
         self.ccfolia_enabled = os.getenv("CCFOLIA_ENABLED", "false").lower() in ("1", "true", "yes", "on")
         self.ccfolia_host = os.getenv("CCFOLIA_HOST", "127.0.0.1")
         self.ccfolia_port = int(os.getenv("CCFOLIA_PORT", "8766"))
         # Configuration is environment-only. YAML is intentionally not read.
-        self.discord_access_token = os.getenv("DISCORD_ACCESS_TOKEN", "").strip()
+        self.discord_access_token = (
+            os.getenv("DISCORD_ACCESS_TOKEN", "").strip()
+            or os.getenv("DISCORD_TOKEN", "").strip()
+        )
         self.discord_application_id = os.getenv("DISCORD_APPLICATION_ID", "").strip()
         self.discord_shard_count = max(1, int(os.getenv("DISCORD_SHARD_COUNT", "1")))
         self.discord_shard_id = int(os.getenv("DISCORD_SHARD_ID", "0"))

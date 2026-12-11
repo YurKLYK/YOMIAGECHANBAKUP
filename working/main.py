@@ -8,10 +8,50 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import discord
-import requests
 from discord import app_commands
 from discord.ext import commands
-from gradio_client import Client
+
+
+def _tsukemono_mode_enabled() -> bool:
+    """Tsukemono Edition (TTS-free) mode switch.
+
+    Reads the process environment first, then the .env files Config would
+    load (YOMIAGE_ENV_FILE, then working/.env), because the mode must be
+    known before optional TTS-adjacent imports happen.
+    """
+    keys = ("YOMIAGE_TSUKEMONO", "TSUKEMONO_EDITION")
+    for key in keys:
+        if os.environ.get(key, "").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    candidates = []
+    if os.environ.get("YOMIAGE_ENV_FILE"):
+        candidates.append(Path(os.environ["YOMIAGE_ENV_FILE"]))
+    candidates.append(Path(__file__).resolve().parent / ".env")
+    for candidate in candidates:
+        try:
+            for line in candidate.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                name, _, value = line.partition("=")
+                if name.strip() in keys and value.strip().strip("\"'").lower() in (
+                    "1", "true", "yes", "on",
+                ):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+TSUKEMONO_MODE = _tsukemono_mode_enabled()
+
+if TSUKEMONO_MODE:
+    # Tsukemono: no VOICEVOX ENGINE HTTP client and no RVC/Gradio client.
+    requests = None
+    Client = None
+else:
+    import requests
+    from gradio_client import Client
 
 from src.cogs import feedback_cog
 from src.custom_emojis import render as ui_emoji
@@ -39,7 +79,6 @@ from src import (
     earthquake_service,
     chime_service,
     guild_tts_manager,
-    lightweight_tts,
     logging_setup,
     music_player,
     music_service,
@@ -55,13 +94,9 @@ from src import (
     performance_monitor,
     congestion_monitor,
     performance_events,
-    voice_message_transcriber,
     voice_connection,
-    voice_service,
-    tts_cache,
     voice_state_events,
     user_data_db,
-    voicevox_core_tts,
     rate_limiter,
     radio_service,
     radio_views,
@@ -70,6 +105,21 @@ from src import (
     system_message_format,
     tts_fallback_views,
 )
+
+if TSUKEMONO_MODE:
+    lightweight_tts = None
+    voice_message_transcriber = None
+    voice_service = None
+    tts_cache = None
+    voicevox_core_tts = None
+else:
+    from src import (
+        lightweight_tts,
+        tts_cache,
+        voice_message_transcriber,
+        voice_service,
+        voicevox_core_tts,
+    )
 
 if __name__ == "__main__":
     os.umask(0o077)
@@ -80,13 +130,15 @@ if __name__ == "__main__":
     config = config.Config()
     user_data_db.init_db()
     paths.ensure_runtime_directories()
+    # Tsukemono: never construct any TTS backend (VOICEVOX CORE /
+    # OpenJTalk / whisper / RVC). See tsukemono_edition/INTEGRATION.md.
     core_tts = (
         voicevox_core_tts.VoicevoxCoreTTS(config)
-        if config.tts_backend == "core"
+        if config.tts_backend == "core" and not TSUKEMONO_MODE
         else None
     )
     light_tts = None
-    if config.lightweight_tts_enabled:
+    if config.lightweight_tts_enabled and not TSUKEMONO_MODE:
         try:
             light_tts = lightweight_tts.LightweightTTS()
             print("Lightweight TTS ready: OpenJTalk")
@@ -94,11 +146,11 @@ if __name__ == "__main__":
             print(f"軽量音声を無効化しました: {error}")
     voice_transcriber = (
         voice_message_transcriber.VoiceMessageTranscriber(config)
-        if config.voice_message_enabled
+        if config.voice_message_enabled and not TSUKEMONO_MODE
         else None
     )
     rvc_client = None
-    if not config.rvc_disabled:
+    if not config.rvc_disabled and not TSUKEMONO_MODE:
         try:
             rvc_client = Client(f"http://{config.rvc_host}:{config.rvc_port}/")
             rvc_client.httpx_auth = (
@@ -115,6 +167,7 @@ if __name__ == "__main__":
             config.rvc_disabled = True
             print(f"RVCに接続できないため無効化しました: {error}")
 
+    guild_tts_manager_module = guild_tts_manager
     guild_tts_manager = guild_tts_manager.guild_tts_manager()
     perf_monitor = performance_monitor.PerformanceMonitor(
         machine_id=config.performance_machine_id,
@@ -225,6 +278,9 @@ if __name__ == "__main__":
             await self._resolve(interaction, False)
 
     def build_speaker_choices():
+        if TSUKEMONO_MODE:
+            # Tsukemono: no speakers, and no ENGINE /speakers request.
+            return []
         def is_talk_style(style):
             # Some VOICEVOX versions expose singing and frame-decoder styles
             # through the same /speakers endpoint. They cannot synthesize
@@ -319,27 +375,67 @@ if __name__ == "__main__":
     entitlement_store = plan_access.PlanAccessStore(config.bot_admin_user_id, free_plan_grants)
     if congestion_admission is not None:
         congestion_admission.plan_access = entitlement_store
-    voice_playback = voice_service.VoiceService(
-        config,
-        user_data_db,
-        paths,
-        core_tts,
-        guild_tts_manager,
-        ffmpeg_path,
-        rvc_client,
-        plan_access=entitlement_store,
-        lightweight_tts=light_tts,
-        tts_cache=tts_cache.TTSCache(
-            config.tts_cache_dir or paths.TTS_CACHE_DIR,
-            enabled=config.tts_cache_enabled,
-            max_bytes=config.tts_cache_max_bytes,
-            ttl_seconds=config.tts_cache_ttl_seconds,
-        ),
-    )
+    if TSUKEMONO_MODE:
+        from tsukemono.voice_stub import TsukemonoVoicePlayback
+
+        voice_playback = TsukemonoVoicePlayback(
+            guild_tts_manager=guild_tts_manager,
+            ffmpeg_path=ffmpeg_path,
+        )
+    else:
+        voice_playback = voice_service.VoiceService(
+            config,
+            user_data_db,
+            paths,
+            core_tts,
+            guild_tts_manager,
+            ffmpeg_path,
+            rvc_client,
+            plan_access=entitlement_store,
+            lightweight_tts=light_tts,
+            tts_cache=tts_cache.TTSCache(
+                config.tts_cache_dir or paths.TTS_CACHE_DIR,
+                enabled=config.tts_cache_enabled and not TSUKEMONO_MODE,
+                max_bytes=config.tts_cache_max_bytes,
+                ttl_seconds=config.tts_cache_ttl_seconds,
+            ),
+        )
     asyncio.run(voice_playback.tts_cache.initialize())
     asyncio.run(voice_playback.tts_cache.cleanup())
     play_text = voice_playback.play
     schedule_play_text = voice_playback.schedule
+    if TSUKEMONO_MODE:
+        # Tsukemono: text is never synthesized. schedule_play_text becomes
+        # a no-op that still admits the event (so separately configured
+        # join sounds / audio triggers keep working) and still plays an
+        # intro audio file when one was attached (e.g. dice effects).
+        def schedule_play_text(guild, text, **kwargs):  # noqa: F811
+            intro_audio_path = kwargs.get("intro_audio_path")
+            if intro_audio_path and guild is not None:
+                voice_client = getattr(guild, "voice_client", None)
+                if voice_client is not None and voice_client.is_connected():
+                    try:
+                        from src.deferred_audio import DeferredFFmpegAudio
+
+                        guild_tts_manager.enqueue(
+                            voice_client,
+                            guild,
+                            DeferredFFmpegAudio(
+                                intro_audio_path, executable=ffmpeg_path
+                            ),
+                        )
+                    except Exception:
+                        logger.exception("tsukemono: intro audio enqueue failed")
+            on_result = kwargs.get("on_result")
+            if on_result is not None:
+                try:
+                    on_result("ignored")
+                except Exception:
+                    logger.exception("tsukemono: on_result callback failed")
+            return True
+
+        async def play_text(*args, **kwargs):  # noqa: F811
+            return None
 
     intents = discord.Intents.all()
     intents.members = False
@@ -371,9 +467,15 @@ if __name__ == "__main__":
     tree = client.tree
     client.yomiage_admin_id = BOT_ADMIN_USER_ID
     client.yomiage_extensions = (
-        "src.cogs.sync_cog",
-        "src.cogs.music_prefix_cog",
-        "src.cogs.ccfolia_keys_cog",
+        # Tsukemono: no hot-reload sync cog (it swaps TTS classes) and no
+        # CCFOLIA keys cog (CCFOLIA is disabled in the beta config).
+        ("src.cogs.music_prefix_cog",)
+        if TSUKEMONO_MODE
+        else (
+            "src.cogs.sync_cog",
+            "src.cogs.music_prefix_cog",
+            "src.cogs.ccfolia_keys_cog",
+        )
     )
     admin_anomalies = anomaly_reporter.AdminAnomalyReporter(
         client, BOT_ADMIN_USER_ID
@@ -803,7 +905,7 @@ if __name__ == "__main__":
                 )
         if not hasattr(client, "slow_tts_notice_audio_ready"):
             client.slow_tts_notice_audio_ready = True
-            if await voice_playback.prepare_slow_tts_notice_audio():
+            if not TSUKEMONO_MODE and await voice_playback.prepare_slow_tts_notice_audio():
                 print("遅延案内音声を事前生成しました")
         dashboard_task = getattr(client, "dashboard_sync_task", None)
         if config.control_api_enabled and (dashboard_task is None or dashboard_task.done()):
@@ -918,6 +1020,15 @@ if __name__ == "__main__":
                 ),
                 "voice_state_checkpoint",
             )
+        if TSUKEMONO_MODE:
+            from tsukemono.guard import assert_no_tts_loaded
+
+            assert_no_tts_loaded()
+            if tsukemono_manager is not None:
+                for voice_client in list(client.voice_clients):
+                    guild = getattr(voice_client, "guild", None)
+                    if guild is not None:
+                        tsukemono_manager.attach_voice_client(guild.id, voice_client)
         if not getattr(client, "commands_synced", False):
             await tree.sync()
             client.commands_synced = True
@@ -1396,6 +1507,89 @@ if __name__ == "__main__":
         vote_command,
     )
 
+    # ---- Tsukemono Edition: external-TTS-bot ducking wiring ----
+    tsukemono_manager = None
+    if TSUKEMONO_MODE:
+        from tsukemono.discord_adapter import (
+            TsukemonoDuckingManager,
+            ducking_settings_embed,
+            make_ducking_settings_view,
+        )
+        from tsukemono.guard import assert_no_tts_loaded
+        from tsukemono.store import TsukemonoStore
+
+        assert_no_tts_loaded()
+        _tsukemono_db_path = os.environ.get("TSUKEMONO_DB_PATH", "").strip() or str(
+            paths.DATA_DIR / "tsukemono.db"
+        )
+        Path(_tsukemono_db_path).parent.mkdir(parents=True, exist_ok=True)
+        tsukemono_store = TsukemonoStore(_tsukemono_db_path)
+
+        def _tsukemono_mixers(guild_id):
+            """All live mixers that may carry music/radio/ambient audio."""
+            found = []
+            seen = set()
+
+            def _add(mixer):
+                if mixer is not None and id(mixer) not in seen:
+                    seen.add(id(mixer))
+                    found.append(mixer)
+
+            _add(guild_tts_manager_module.mixer_dict.get(guild_id))
+            _add(guild_tts_manager_module.blocked_mixer_dict.get(guild_id))
+            player = music_players.get(guild_id)
+            if player is not None:
+                _add(getattr(player, "mixer", None))
+            listener_mixers = getattr(radio_manager, "listener_mixers", {}) or {}
+            _add(listener_mixers.get(guild_id))
+            return [mixer for mixer in found if not getattr(mixer, "closed", False)]
+
+        def _tsukemono_primary_target(guild_id):
+            settings = tsukemono_store.load_settings(guild_id)
+            ids = getattr(settings, "target_bot_ids", ()) or ()
+            return int(ids[0]) if ids else 0
+
+        tsukemono_manager = TsukemonoDuckingManager(
+            get_settings=tsukemono_store.load_settings,
+            get_mixer=_tsukemono_mixers,
+            own_user_id=lambda: client.user.id if client.user else None,
+            on_stats=lambda guild_id, stats: tsukemono_store.save_stats(
+                guild_id, _tsukemono_primary_target(guild_id), stats
+            ),
+        )
+        # Packet detection needs the voice client attached after every
+        # connect/move; voice_connection is the single choke point.
+        voice_connection.configure_tsukemono_attach(
+            tsukemono_manager.attach_voice_client
+        )
+        logger.info("Tsukemono Edition mode: TTS disabled, ducking manager ready")
+
+        @tree.command(
+            name="tsukemono",
+            description="外部読み上げBot連携（ダッキング）の設定",
+        )
+        async def tsukemono_command(interaction: discord.Interaction):
+            if interaction.guild is None:
+                await interaction.response.send_message(
+                    "この設定はサーバー内で使用してください。", ephemeral=True
+                )
+                return
+            if not interaction.user.guild_permissions.administrator:
+                await interaction.response.send_message(
+                    "管理者権限が必要です。", ephemeral=True
+                )
+                return
+            settings = tsukemono_store.load_settings(interaction.guild.id)
+            view = make_ducking_settings_view(
+                guild_id=interaction.guild.id,
+                settings=settings,
+                save_settings=tsukemono_store.save_settings,
+                on_settings_changed=lambda gid, s: tsukemono_manager.refresh_guild(gid),
+            )
+            await interaction.response.send_message(
+                embed=ducking_settings_embed(settings), view=view, ephemeral=True
+            )
+
     async def on_guild_join(guild):
         view = pinned_menu_service.PinnedMenuOnboardingView(
             lambda interaction: setting_command(interaction, action="pinned_menu")
@@ -1417,6 +1611,8 @@ if __name__ == "__main__":
     )
 
     async def on_voice_state_update(member, before, after):
+        if tsukemono_manager is not None:
+            await tsukemono_manager.on_voice_state_update(member, before, after)
         if member.id == client.user.id and before.channel is not None and after.channel is None:
             ambient_registry.close(member.guild.id)
         station = radio_manager.stations.get(member.guild.id)
@@ -1496,6 +1692,11 @@ if __name__ == "__main__":
                 return
         if await audio_uploads.handle(message):
             return
+        if tsukemono_manager is not None:
+            # Human text feeds the reading-duration estimate only;
+            # handle_reading_message below keeps audio triggers working
+            # while its text path no-ops via the schedule wrapper.
+            await tsukemono_manager.on_message(message)
         await message_events.handle_reading_message(
             message,
             music_mode_guilds=music_mode_guilds,
