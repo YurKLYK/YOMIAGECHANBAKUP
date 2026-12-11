@@ -34,11 +34,14 @@ Other preconditions / notes
 ---------------------------
 * The bot must join voice with ``self_deaf=False`` or Discord will not
   send it other members' voice packets at all.
-* Only the configured target bot IDs' packets are acted on. Human
-  users' voice packets are ignored (SSRC filter), and human *text*
-  messages are what feeds duration estimation, because that is what
-  the external TTS bot reads aloud. Bot-authored messages (including
-  this bot's own) never feed estimation.
+* Target-bot packets feed bot ducking; human packets feed human
+  ducking only when the guild mode selects it (default off).
+  Either way only RTP header SSRC + arrival time are used: payloads
+  are never decrypted, decoded, recorded, or stored, and no speech
+  recognition happens. Human *text* messages feed duration
+  estimation for the external TTS bot. Bot-authored messages
+  (including this bot's own) never feed estimation. This bot's own
+  packets never trigger ducking.
 * ``discord`` is imported lazily inside the UI factory functions, so
   importing this module succeeds without discord.py installed. The
   core ``tsukemono`` package (settings/controller/packet) is likewise
@@ -273,6 +276,11 @@ class _GuildState:
     controller: Any = None
     # SSRCs learned from OP5, keyed by target bot user_id.
     ssrc_by_user: dict[int, int] = field(default_factory=dict)
+    # Human SSRCs learned from OP5 (only populated/used when the
+    # guild mode includes human ducking).
+    human_ssrc_by_user: dict[int, int] = field(default_factory=dict)
+    # user_id -> is_bot, from member scan / voice-state / guild cache.
+    member_is_bot: dict[int, bool] = field(default_factory=dict)
     # None = presence unknown (estimation allowed); otherwise the set of
     # target bots currently known to be in a voice channel.
     present_target_ids: set[int] | None = None
@@ -304,6 +312,16 @@ class _GuildState:
     @property
     def target_ssrcs(self) -> set[int]:
         return set(self.ssrc_by_user.values())
+
+    def ssrc_owner(self, ssrc: int):
+        """('bot'|'human', user_id) for a learned SSRC, else None."""
+        for user_id, value in self.ssrc_by_user.items():
+            if value == ssrc:
+                return ("bot", user_id)
+        for user_id, value in self.human_ssrc_by_user.items():
+            if value == ssrc:
+                return ("human", user_id)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -400,9 +418,13 @@ class TsukemonoDuckingManager:
 
     @staticmethod
     def _settings_usable(settings: Any) -> bool:
+        if settings is None:
+            return False
+        configured = getattr(settings, "configured", None)
+        if configured is not None:
+            return bool(configured)
         return bool(
-            settings is not None
-            and getattr(settings, "enabled", False)
+            getattr(settings, "enabled", False)
             and getattr(settings, "target_bot_ids", ())
         )
 
@@ -597,12 +619,15 @@ class TsukemonoDuckingManager:
         if not mixers:
             logger.debug("tsukemono: no mixer guild=%s (ducking skipped)", guild_id)
             return
-        if active:
-            music = _clamp01(music_ratio)
-            ambient = _clamp01(ambient_ratio)
-        else:
-            music = _clamp01(getattr(settings, "music_duck_ratio", music_ratio))
-            ambient = _clamp01(getattr(settings, "ambient_duck_ratio", ambient_ratio))
+        # Controller emits the last duck ratios also on release, so
+        # the mixer release ramp span is correct for bot/human alike.
+        music = _clamp01(music_ratio)
+        ambient = _clamp01(ambient_ratio)
+        controller = state.controller if state else None
+        attack = float(getattr(controller, "current_attack_seconds", None)
+                       or getattr(settings, "attack_seconds", 0.15))
+        release = float(getattr(controller, "current_release_seconds", None)
+                        or getattr(settings, "release_seconds", 0.8))
         for mixer in mixers:
             set_ducking = getattr(mixer, "set_external_ducking", None)
             if not callable(set_ducking):
@@ -620,8 +645,8 @@ class TsukemonoDuckingManager:
                     bool(active),
                     music_ratio=music,
                     ambient_ratio=ambient,
-                    attack_seconds=float(getattr(settings, "attack_seconds", 0.15)),
-                    release_seconds=float(getattr(settings, "release_seconds", 0.8)),
+                    attack_seconds=attack,
+                    release_seconds=release,
                 )
             except Exception:
                 logger.exception(
@@ -674,6 +699,8 @@ class TsukemonoDuckingManager:
         if controller is None:
             return False
         state = self._guilds[guild_id]
+        if not getattr(state.settings, "bot_ducking", True):
+            return False  # human-only / off mode: no estimation
         channel_ids = tuple(getattr(state.settings, "text_channel_ids", ()) or ())
         channel = getattr(message, "channel", None)
         if channel_ids and (channel is None or int(channel.id) not in channel_ids):
@@ -716,9 +743,35 @@ class TsukemonoDuckingManager:
         state = self._guilds.get(guild_id)
         settings = state.settings if state and state.settings else self._load_settings(guild_id)
         target_ids = tuple(getattr(settings, "target_bot_ids", ()) or ())
-        if member_id not in target_ids:
-            return  # humans and unrelated bots: not tracked, by design
+        is_bot = bool(getattr(member, "bot", False))
         state = self._state_for(guild_id)
+        state.member_is_bot[member_id] = is_bot
+        if member_id not in target_ids:
+            # Human (or unrelated bot): clear speaking state on
+            # leave / move-away / mute / deafen. Unrelated bots are
+            # never tracked as speakers.
+            if not is_bot and state.controller is not None:
+                bot_channel = getattr(
+                    getattr(state.voice_client, "channel", None), "id", None)
+                muted = bool(getattr(after, "self_mute", False)
+                             or getattr(after, "mute", False)
+                             or getattr(after, "self_deaf", False)
+                             or getattr(after, "deaf", False))
+                left = after_channel is None or (
+                    bot_channel is not None
+                    and int(after_channel.id) != int(bot_channel))
+                if left or muted:
+                    state.human_ssrc_by_user.pop(member_id, None)
+                    try:
+                        state.controller.handle_human_left(member_id)
+                        self._wake_tick(state)
+                    except Exception:
+                        logger.exception(
+                            "tsukemono: handle_human_left failed guild=%s",
+                            guild_id)
+            elif after_channel is None:
+                state.human_ssrc_by_user.pop(member_id, None)
+            return
         if state.present_target_ids is None:
             state.present_target_ids = set()
         if after_channel is not None:
@@ -787,18 +840,35 @@ class TsukemonoDuckingManager:
                 # tiny: header SSRC check only, no payload retention.
                 try:
                     st = self._guilds.get(_gid)
-                    if st is None or st.controller is None or not st.ssrc_by_user:
+                    if st is None or st.controller is None:
+                        return
+                    if not st.ssrc_by_user and not st.human_ssrc_by_user:
                         return
                     ssrc = _parse_rtp_ssrc(data)
-                    if ssrc is not None and ssrc in st.target_ssrcs:
-                        was_active = bool(getattr(st.controller, "active", False))
+                    if ssrc is None:
+                        return
+                    owner = st.ssrc_owner(ssrc)
+                    if owner is None:
+                        return
+                    kind, user_id = owner
+                    settings = st.settings
+                    if kind == "bot":
+                        if not getattr(settings, "bot_ducking", True):
+                            return
+                    elif not getattr(settings, "human_ducking", False):
+                        return  # human detection off: ignore packets
+                    was_active = bool(getattr(st.controller, "active", False))
+                    if kind == "bot":
                         st.controller.handle_packet()
-                        # While already ducking, the scheduled tick
-                        # recomputes from the latest packet, so only
-                        # wake the loop on the idle -> speaking edge
-                        # (avoids 50 wakeups/sec from this thread).
-                        if not was_active:
-                            self._wake_tick(st, from_thread=True)
+                    else:
+                        st.controller.handle_human_packet(user_id)
+                    # While already ducking, the scheduled tick
+                    # recomputes from the latest packet, so only wake
+                    # the loop on the idle -> speaking edge (avoids
+                    # 50 wakeups/sec from this thread). Human hold
+                    # expiry is scheduled via next_deadline.
+                    if not was_active:
+                        self._wake_tick(st, from_thread=True)
                 except Exception:
                     logger.debug(
                         "tsukemono: socket listener error guild=%s",
@@ -898,6 +968,7 @@ class TsukemonoDuckingManager:
         state.original_send_binary = None
         state.wrapped_send_binary = None
         state.ssrc_by_user.clear()
+        state.human_ssrc_by_user.clear()
 
     def _install_dave_binary_logging(self, state: _GuildState, voice_client) -> None:
         """Log DAVE/MLS binary frames (opcode + length only).
@@ -1097,6 +1168,8 @@ class TsukemonoDuckingManager:
             if parsed is None:
                 return
             user_id, ssrc = parsed
+            if self._own_id() is not None and user_id == self._own_id():
+                return  # own playback never triggers ducking
             target_ids = tuple(
                 getattr(state.settings, "target_bot_ids", ()) or ()
             )
@@ -1111,6 +1184,17 @@ class TsukemonoDuckingManager:
                 if state.present_target_ids is None:
                     state.present_target_ids = set()
                 state.present_target_ids.add(user_id)
+                return
+            # Human SSRC learning only when the mode selects it;
+            # otherwise human packets are not even mapped.
+            if not getattr(state.settings, "human_ducking", False):
+                return
+            is_bot = state.member_is_bot.get(user_id)
+            if is_bot is None:
+                is_bot = self._lookup_is_bot(state, user_id)
+            if is_bot is False:
+                state.human_ssrc_by_user[user_id] = ssrc
+            # Bots (non-target) and unknown members: ignored.
         elif op == 13:  # Client Disconnect (defensive; unverified live).
             data = msg.get("d") or {}
             try:
@@ -1118,6 +1202,13 @@ class TsukemonoDuckingManager:
             except (TypeError, ValueError):
                 return
             state.ssrc_by_user.pop(user_id, None)
+            state.human_ssrc_by_user.pop(user_id, None)
+            if state.controller is not None:
+                try:
+                    state.controller.handle_human_left(user_id)
+                except Exception:
+                    logger.debug("tsukemono: op13 human clear failed",
+                                 exc_info=True)
 
     def _scan_voice_members(self, state: _GuildState, voice_client: Any) -> None:
         """Seed target presence from the channel we just joined."""
@@ -1132,8 +1223,31 @@ class TsukemonoDuckingManager:
             state.present_target_ids = {
                 int(m.id) for m in members if int(m.id) in target_ids
             }
+            for m in members:
+                state.member_is_bot[int(m.id)] = bool(getattr(m, "bot", False))
         except Exception:
             logger.debug("tsukemono: voice member scan failed", exc_info=True)
+
+    def _lookup_is_bot(self, state: _GuildState, user_id: int):
+        """Resolve member bot flag from channel/guild cache, or None."""
+        try:
+            vc = state.voice_client
+            channel = getattr(vc, "channel", None)
+            for m in getattr(channel, "members", None) or ():
+                if int(m.id) == int(user_id):
+                    state.member_is_bot[int(user_id)] = bool(
+                        getattr(m, "bot", False))
+                    return state.member_is_bot[int(user_id)]
+            guild = getattr(vc, "guild", None)
+            get_member = getattr(guild, "get_member", None)
+            member = get_member(int(user_id)) if callable(get_member) else None
+            if member is not None:
+                state.member_is_bot[int(user_id)] = bool(
+                    getattr(member, "bot", False))
+                return state.member_is_bot[int(user_id)]
+        except Exception:
+            logger.debug("tsukemono: member lookup failed", exc_info=True)
+        return None
 
     def _warn_if_self_deaf(self, state: _GuildState, voice_client: Any) -> None:
         try:
@@ -1188,14 +1302,29 @@ def ducking_settings_embed(settings: Any):
         values = tuple(values or ())
         return ", ".join(str(v) for v in values) if values else "（未設定）"
 
+    mode = getattr(settings, "mode", "bot")
+    mode_label = {
+        "off": "OFF", "bot": "Botのみ",
+        "human": "人間のみ", "both": "両方",
+    }.get(mode, mode)
     embed = discord.Embed(
-        title="読み上げちゃん Tsukemono Edition β — 外部Botダッキング設定",
+        title="読み上げちゃん おひたしEdition β — 自動音量調整（ダッキング）設定",
         description=(
-            "他Botの読み上げ中に音楽・環境音を下げる設定です。"
-            "対象Botと読み上げチャンネルを指定してください。"
+            "読み上げBotや人間の発話中に音楽・環境音・ラジオを"
+            "自動で下げる設定です。"
         ),
     )
     embed.add_field(name="有効", value="ON" if settings.enabled else "OFF")
+    embed.add_field(name="ダッキング対象", value=mode_label)
+    if mode in ("human", "both"):
+        embed.add_field(
+            name="人間の発話検知について",
+            value=(
+                "発話しているかどうか（音声パケットの到着）のみを"
+                "利用します。録音・文字起こし・音声の保存は行いません。"
+            ),
+            inline=False,
+        )
     embed.add_field(name="対象Bot ID", value=ids(settings.target_bot_ids))
     channels = ids(settings.text_channel_ids)
     embed.add_field(
@@ -1226,6 +1355,32 @@ def ducking_settings_embed(settings: Any):
     )
     embed.add_field(
         name="自動補正", value="ON" if settings.auto_correction else "OFF"
+    )
+    embed.add_field(
+        name="人間発話時（音楽 / 環境音）",
+        value=(
+            f"{getattr(settings, 'human_duck_ratio', 0.3) * 100:g}% / "
+            f"{getattr(settings, 'human_ambient_duck_ratio', 0.3) * 100:g}%"
+        ),
+    )
+    embed.add_field(
+        name="人間 attack / hold / release",
+        value=(
+            f"{getattr(settings, 'human_attack_seconds', 0.1):g} 秒 / "
+            f"{getattr(settings, 'human_hold_seconds', 0.6):g} 秒 / "
+            f"{getattr(settings, 'human_release_seconds', 0.8):g} 秒"
+        ),
+    )
+    apply_music = getattr(settings, "human_apply_music", True)
+    apply_ambient = getattr(settings, "human_apply_ambient", True)
+    targets = []
+    if apply_music:
+        targets.append("音楽・ラジオ")
+    if apply_ambient:
+        targets.append("環境音")
+    embed.add_field(
+        name="人間発話の適用先",
+        value="、".join(targets) if targets else "なし",
     )
     return embed
 
@@ -1407,11 +1562,78 @@ def make_ducking_settings_view(
                 end_margin_seconds=float(self.margin.value),
             )
 
+    class HumanModal(_BaseModal):
+        def __init__(self, view):
+            super().__init__(view, "人間の発話ダッキング詳細")
+            s = view.settings
+            self.ratio = _float_field(
+                "音楽・ラジオを何%まで下げるか",
+                getattr(s, "human_duck_ratio", 0.3) * 100)
+            self.ambient = _float_field(
+                "環境音を何%まで下げるか",
+                getattr(s, "human_ambient_duck_ratio", 0.3) * 100)
+            self.attack = _float_field(
+                "attack（下げる速さ・秒）",
+                getattr(s, "human_attack_seconds", 0.1))
+            self.hold = _float_field(
+                "hold（発話終了後の維持・秒）",
+                getattr(s, "human_hold_seconds", 0.6))
+            self.release = _float_field(
+                "release（戻す速さ・秒）",
+                getattr(s, "human_release_seconds", 0.8))
+            for item in (self.ratio, self.ambient, self.attack,
+                         self.hold, self.release):
+                self.add_item(item)
+
+        async def on_submit(self, interaction):
+            await self._apply(
+                interaction,
+                human_duck_ratio=float(self.ratio.value) / 100.0,
+                human_ambient_duck_ratio=float(self.ambient.value) / 100.0,
+                human_attack_seconds=float(self.attack.value),
+                human_hold_seconds=float(self.hold.value),
+                human_release_seconds=float(self.release.value),
+            )
+
     class DuckingSettingsView(discord.ui.View):
         def __init__(self):
             super().__init__(timeout=timeout)
             self.settings = settings
+            mode = getattr(settings, "mode", "bot")
+            select = discord.ui.Select(
+                placeholder="ダッキング対象（OFF / Botのみ / 人間のみ / 両方）",
+                options=[
+                    discord.SelectOption(
+                        label="OFF", value="off", default=mode == "off",
+                        description="自動音量調整なし"),
+                    discord.SelectOption(
+                        label="Botのみ", value="bot", default=mode == "bot",
+                        description="指定した読み上げBotの発話に反応"),
+                    discord.SelectOption(
+                        label="人間のみ", value="human",
+                        default=mode == "human",
+                        description="人間の発話に反応（発話状態のみ利用）"),
+                    discord.SelectOption(
+                        label="両方", value="both", default=mode == "both",
+                        description="読み上げBotと人間の両方に反応"),
+                ],
+                row=0,
+            )
+            select.callback = self._on_mode_select
+            self.add_item(select)
 
+        async def _on_mode_select(self, interaction):
+            value = interaction.data["values"][0]
+            new_settings = replace(self.settings, mode=value)
+            if await _persist(self, interaction, new_settings):
+                # Rebuild so the select default reflects the new mode.
+                fresh = make_ducking_settings_view(
+                    guild_id=guild_id, settings=new_settings,
+                    save_settings=save_settings,
+                    on_settings_changed=on_settings_changed,
+                    timeout=timeout)
+                await interaction.response.edit_message(
+                    embed=ducking_settings_embed(new_settings), view=fresh)
         async def interaction_check(self, interaction) -> bool:
             if is_admin_interaction(interaction):
                 return True
@@ -1429,37 +1651,49 @@ def make_ducking_settings_view(
                     embed=ducking_settings_embed(new_settings), view=self
                 )
 
-        @discord.ui.button(label="有効/無効", style=discord.ButtonStyle.primary, row=0)
+        @discord.ui.button(label="有効/無効", style=discord.ButtonStyle.primary, row=1)
         async def toggle_enabled(self, interaction, button):
             await self._toggle(interaction, "enabled")
 
-        @discord.ui.button(label="自動補正 ON/OFF", style=discord.ButtonStyle.primary, row=0)
+        @discord.ui.button(label="自動補正 ON/OFF", style=discord.ButtonStyle.primary, row=1)
         async def toggle_auto(self, interaction, button):
             await self._toggle(interaction, "auto_correction")
 
-        @discord.ui.button(label="対象Bot", style=discord.ButtonStyle.secondary, row=1)
+        @discord.ui.button(label="人間→音楽/ラジオ", style=discord.ButtonStyle.secondary, row=1)
+        async def toggle_human_music(self, interaction, button):
+            await self._toggle(interaction, "human_apply_music")
+
+        @discord.ui.button(label="人間→環境音", style=discord.ButtonStyle.secondary, row=1)
+        async def toggle_human_ambient(self, interaction, button):
+            await self._toggle(interaction, "human_apply_ambient")
+
+        @discord.ui.button(label="対象Bot", style=discord.ButtonStyle.secondary, row=2)
         async def edit_targets(self, interaction, button):
             await interaction.response.send_modal(TargetBotsModal(self))
 
-        @discord.ui.button(label="対象チャンネル", style=discord.ButtonStyle.secondary, row=1)
+        @discord.ui.button(label="対象チャンネル", style=discord.ButtonStyle.secondary, row=2)
         async def edit_channels(self, interaction, button):
             await interaction.response.send_modal(ChannelsModal(self))
 
-        @discord.ui.button(label="速度・遅延", style=discord.ButtonStyle.secondary, row=2)
+        @discord.ui.button(label="速度・遅延", style=discord.ButtonStyle.secondary, row=3)
         async def edit_estimation(self, interaction, button):
             await interaction.response.send_modal(EstimationModal(self))
 
-        @discord.ui.button(label="ダッキング量", style=discord.ButtonStyle.secondary, row=2)
+        @discord.ui.button(label="ダッキング量", style=discord.ButtonStyle.secondary, row=3)
         async def edit_amount(self, interaction, button):
             await interaction.response.send_modal(DuckAmountModal(self))
 
-        @discord.ui.button(label="attack/release", style=discord.ButtonStyle.secondary, row=3)
+        @discord.ui.button(label="attack/release", style=discord.ButtonStyle.secondary, row=4)
         async def edit_ramp(self, interaction, button):
             await interaction.response.send_modal(RampModal(self))
 
-        @discord.ui.button(label="無音判定・余裕", style=discord.ButtonStyle.secondary, row=3)
+        @discord.ui.button(label="無音判定・余裕", style=discord.ButtonStyle.secondary, row=4)
         async def edit_silence(self, interaction, button):
             await interaction.response.send_modal(SilenceModal(self))
+
+        @discord.ui.button(label="人間発話の詳細", style=discord.ButtonStyle.secondary, row=4)
+        async def edit_human(self, interaction, button):
+            await interaction.response.send_modal(HumanModal(self))
 
         @discord.ui.button(label="数値をリセット", style=discord.ButtonStyle.danger, row=4)
         async def reset(self, interaction, button):
@@ -1467,6 +1701,7 @@ def make_ducking_settings_view(
             defaults = type(self.settings)()
             new_settings = replace(
                 defaults,
+                mode=getattr(self.settings, "mode", "bot"),
                 target_bot_ids=self.settings.target_bot_ids,
                 text_channel_ids=self.settings.text_channel_ids,
             )

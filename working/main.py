@@ -1471,14 +1471,21 @@ if __name__ == "__main__":
         if store is None:
             return None
         settings = store.load_settings(guild_id)
-        if not getattr(settings, "enabled", False):
-            return "ダッキング：無効"
-        if not getattr(settings, "target_bot_ids", ()):
-            return "ダッキング：有効（対象Bot未設定）"
+        mode = getattr(settings, "mode", "bot")
+        if not getattr(settings, "enabled", False) or mode == "off":
+            return "自動音量調整：無効"
+        mode_label = {"bot": "Botのみ", "human": "人間のみ",
+                      "both": "Bot＋人間"}.get(mode, mode)
+        if mode in ("bot", "both") and not getattr(
+                settings, "target_bot_ids", ()):
+            return f"自動音量調整：有効（{mode_label}・対象Bot未設定）"
         controller = manager.controller_for(guild_id) if manager else None
         if controller is not None and getattr(controller, "active", False):
-            return "ダッキング：作動中（音量を下げています）"
-        return "ダッキング：有効（対象Bot設定済み）"
+            reason = {"bot": "読み上げBot発話中", "human": "人間発話中",
+                      "both": "Bot＋人間発話中"}.get(
+                          getattr(controller, "reason", None), "発話中")
+            return f"自動音量調整：作動中（{reason}・音量を下げています）"
+        return f"自動音量調整：有効（{mode_label}）"
 
     menu_command, pinned_menu_command, register_persistent_operation_views = (
         menu_handlers.create_menu_handlers(

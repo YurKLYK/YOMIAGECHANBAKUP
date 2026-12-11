@@ -16,6 +16,10 @@ class DuckingSettings:
     """Per-guild settings. Ratios are multipliers of the normal gain."""
 
     enabled: bool = True
+    # Ducking target mode: "off" / "bot" / "human" / "both".
+    # Default "bot" preserves pre-human-ducking behaviour exactly;
+    # human detection is opt-in per guild (spec: default OFF).
+    mode: str = "bot"
     target_bot_ids: tuple[int, ...] = ()
     text_channel_ids: tuple[int, ...] = ()  # empty = all channels the bot can see
     base_chars_per_second: float = 7.0
@@ -27,6 +31,18 @@ class DuckingSettings:
     silence_threshold_seconds: float = 0.45
     end_margin_seconds: float = 0.6
     auto_correction: bool = True
+    # Human-speech ducking (spec defaults: 30%, attack 100ms,
+    # hold 600ms, release 800ms). Gain multiplication only; the
+    # normal volume setting is never rewritten.
+    human_duck_ratio: float = 0.30
+    human_ambient_duck_ratio: float = 0.30
+    human_attack_seconds: float = 0.1
+    human_hold_seconds: float = 0.6
+    human_release_seconds: float = 0.8
+    # Per-source application. Radio shares the music background
+    # layer/mixer ratio, so it follows human_apply_music.
+    human_apply_music: bool = True
+    human_apply_ambient: bool = True
     # Safety bounds (not user-facing in the panel, still configurable in code)
     max_queue_size: int = 50
     max_duck_seconds: float = 180.0
@@ -42,13 +58,37 @@ class DuckingSettings:
         self.release_seconds = _clamp(self.release_seconds, 0.01, 10.0)
         self.silence_threshold_seconds = _clamp(self.silence_threshold_seconds, 0.05, 5.0)
         self.end_margin_seconds = _clamp(self.end_margin_seconds, 0.0, 10.0)
+        if self.mode not in ("off", "bot", "human", "both"):
+            self.mode = "bot"
+        self.human_duck_ratio = _clamp(self.human_duck_ratio, 0.0, 1.0)
+        self.human_ambient_duck_ratio = _clamp(
+            self.human_ambient_duck_ratio, 0.0, 1.0)
+        self.human_attack_seconds = _clamp(self.human_attack_seconds, 0.01, 5.0)
+        self.human_hold_seconds = _clamp(self.human_hold_seconds, 0.05, 5.0)
+        self.human_release_seconds = _clamp(self.human_release_seconds, 0.01, 10.0)
         self.max_queue_size = max(1, min(500, int(self.max_queue_size)))
         self.max_duck_seconds = _clamp(self.max_duck_seconds, 5.0, 3600.0)
 
     @property
+    def bot_ducking(self) -> bool:
+        return self.enabled and self.mode in ("bot", "both")
+
+    @property
+    def human_ducking(self) -> bool:
+        return self.enabled and self.mode in ("human", "both")
+
+    @property
     def configured(self) -> bool:
-        """Ducking can only run once at least one target bot is chosen."""
-        return self.enabled and bool(self.target_bot_ids)
+        """Ducking can run when a selected target source is usable.
+
+        Bot modes need at least one target bot; human mode needs no
+        target bot (any human in the VC counts).
+        """
+        if not self.enabled or self.mode == "off":
+            return False
+        if self.mode == "human":
+            return True
+        return bool(self.target_bot_ids)
 
     def to_dict(self) -> dict:
         data = asdict(self)

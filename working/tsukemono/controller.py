@@ -54,6 +54,17 @@ class GuildDuckingController:
         self._last_speech_end: float | None = None
         self._matched_job: _Job | None = None
         self._match_ambiguous = False
+        # Human speech state: user_id -> last packet time. Bounded by
+        # VC membership; entries expire via hold timeout / leave.
+        self._human_last_packet: dict[int, float] = {}
+        # Last emitted desired state, for change detection and for the
+        # adapter/status display (reason + ramp parameters).
+        self._emitted: tuple | None = None
+        self.reason: str | None = None  # "bot" / "human" / "both"
+        self.current_attack_seconds = settings.attack_seconds
+        self.current_release_seconds = settings.release_seconds
+        self.current_music_ratio = 1.0
+        self.current_ambient_ratio = 1.0
 
     # -- properties -----------------------------------------------------
     @property
@@ -64,10 +75,14 @@ class GuildDuckingController:
     def queued(self) -> int:
         return len(self._queue)
 
+    @property
+    def human_speaking(self) -> int:
+        return len(self._human_last_packet)
+
     # -- inputs ---------------------------------------------------------
     def handle_message(self, text: str, now: float | None = None) -> bool:
         """Register a message that the external bot will presumably read."""
-        if self._closed or not self.settings.configured:
+        if self._closed or not self.settings.bot_ducking:
             return False
         now = time.monotonic() if now is None else now
         cps = (self.stats.effective_cps(self.settings.base_chars_per_second)
@@ -97,7 +112,7 @@ class GuildDuckingController:
 
     def handle_packet(self, now: float | None = None) -> None:
         """A voice packet from the target external bot arrived."""
-        if self._closed or not self.settings.configured:
+        if self._closed or not self.settings.bot_ducking:
             return
         now = time.monotonic() if now is None else now
         if self._speech_start is None:
@@ -106,6 +121,27 @@ class GuildDuckingController:
         self._last_packet = now
         self._update(now)
 
+    def handle_human_packet(self, user_id: int,
+                            now: float | None = None) -> None:
+        """A voice packet from a human VC member arrived.
+
+        Arrival only: payload is never decrypted/decoded/stored.
+        Speaking state = packets within the hold window.
+        """
+        if self._closed or not self.settings.human_ducking:
+            return
+        now = time.monotonic() if now is None else now
+        self._human_last_packet[int(user_id)] = now
+        self._update(now)
+
+    def handle_human_left(self, user_id: int,
+                          now: float | None = None) -> None:
+        """Human left / muted / deafened: clear speaking state."""
+        if int(user_id) in self._human_last_packet:
+            del self._human_last_packet[int(user_id)]
+            now = time.monotonic() if now is None else now
+            self._update(now)
+
     def handle_external_bot_left(self, now: float | None = None) -> None:
         """Target bot left the VC: release ducking immediately (spec 5)."""
         now = time.monotonic() if now is None else now
@@ -113,12 +149,18 @@ class GuildDuckingController:
         self._speech_start = None
         self._last_packet = None
         self._matched_job = None
-        self._set_active(False, now)
+        self._update(now)
 
     def close(self, now: float | None = None) -> None:
         """VC disconnect / shutdown: release everything (spec 7)."""
         now = time.monotonic() if now is None else now
+        self._human_last_packet.clear()
         self.handle_external_bot_left(now)
+        # _update may keep ducking for humans; close always releases.
+        self._queue.clear()
+        self._speech_start = None
+        self._last_packet = None
+        self._emit(False, 1.0, 1.0, now)
         self._closed = True
 
     # -- time -----------------------------------------------------------
@@ -135,6 +177,10 @@ class GuildDuckingController:
         if self._last_packet is not None:
             candidates.append(
                 self._last_packet + self.settings.silence_threshold_seconds)
+        if self._human_last_packet:
+            candidates.append(
+                max(self._human_last_packet.values())
+                + self.settings.human_hold_seconds)
         if self._active and self._active_since is not None:
             candidates.append(self._active_since + self.settings.max_duck_seconds)
         future = [c for c in candidates if c > now]
@@ -148,6 +194,12 @@ class GuildDuckingController:
         if (self._speech_start is not None and self._last_packet is not None
                 and now - self._last_packet >= self.settings.silence_threshold_seconds):
             self._finish_utterance(self._last_packet)
+        if self._human_last_packet:
+            hold = self.settings.human_hold_seconds
+            expired = [u for u, t in self._human_last_packet.items()
+                       if now - t >= hold]
+            for user_id in expired:
+                del self._human_last_packet[user_id]
         self._prune(now)
         self._update(now)
 
@@ -212,56 +264,103 @@ class GuildDuckingController:
         self._matched_job = None
         self._match_ambiguous = False
 
-    def _should_duck(self, now: float) -> bool:
+    def _bot_should_duck(self, now: float) -> bool:
         s = self.settings
-        if not s.configured:
+        if not s.bot_ducking or not s.target_bot_ids:
             return False
-        # Failsafe: never stay ducked forever (spec 5).
-        if (self._active and self._active_since is not None
-                and now - self._active_since >= s.max_duck_seconds
-                and self._speech_start is None):
-            return False
-        # Observed speech: duck while packets are recent. Short silences
-        # below the threshold do not release (spec 4.3); tick() finalises
-        # the utterance once the threshold passes.
         if self._speech_start is not None and self._last_packet is not None:
             if now - self._last_packet < s.silence_threshold_seconds:
                 return True
             if self._queue:
-                # More messages queued: speech likely continues.
                 return True
-        # Estimation window (also the sole signal in fallback mode, 4.5).
         for job in self._queue:
             if job.est_start - s.attack_seconds <= now \
                     <= job.est_end + s.end_margin_seconds:
                 return True
             if job.est_start - s.attack_seconds > now:
-                # Next job starts soon after previous margin: stay ducked
-                # rather than pumping up and down between messages.
                 if self._active and job.est_start - now <= s.end_margin_seconds:
                     return True
                 break
         return False
 
-    def _update(self, now: float) -> None:
-        self._set_active(self._should_duck(now), now)
+    def _human_should_duck(self, now: float) -> bool:
+        if not self.settings.human_ducking:
+            return False
+        hold = self.settings.human_hold_seconds
+        return any(now - t < hold for t in self._human_last_packet.values())
 
-    def _set_active(self, active: bool, now: float) -> None:
-        if active == self._active:
-            return
-        self._active = active
-        self._active_since = now if active else None
+    def _desired(self, now: float):
+        """(active, music_ratio, ambient_ratio, attack, release, reason).
+
+        Bot and human ducking combine by taking the lower ratio per
+        source -- never multiplying (no double-ducking). Restore
+        happens only when every selected target has stopped.
+        """
         s = self.settings
+        if not s.configured:
+            return (False, 1.0, 1.0, s.attack_seconds, s.release_seconds, None)
+        # Failsafe: never stay ducked forever without observed speech.
+        if (self._active and self._active_since is not None
+                and now - self._active_since >= s.max_duck_seconds
+                and self._speech_start is None
+                and not self._human_should_duck(now)):
+            return (False, 1.0, 1.0, s.attack_seconds, s.release_seconds, None)
+        bot = self._bot_should_duck(now)
+        human = self._human_should_duck(now)
+        if not bot and not human:
+            return (False, 1.0, 1.0, s.attack_seconds, s.release_seconds, None)
+        music = 1.0
+        ambient = 1.0
+        if bot:
+            music = min(music, s.music_duck_ratio)
+            ambient = min(ambient, s.ambient_duck_ratio)
+        if human:
+            if s.human_apply_music:
+                music = min(music, s.human_duck_ratio)
+            if s.human_apply_ambient:
+                ambient = min(ambient, s.human_ambient_duck_ratio)
+        # Ramp: faster attack / slower release of the active triggers
+        # so re-attack during release stays smooth (the mixer ramps
+        # from its current ratio).
+        attacks = ([s.attack_seconds] if bot else []) + \
+            ([s.human_attack_seconds] if human else [])
+        releases = ([s.release_seconds] if bot else []) + \
+            ([s.human_release_seconds] if human else [])
+        reason = "both" if bot and human else ("bot" if bot else "human")
+        return (True, music, ambient, min(attacks), max(releases), reason)
+
+    def _update(self, now: float) -> None:
+        active, music, ambient, attack, release, reason = self._desired(now)
+        self.reason = reason
+        self.current_attack_seconds = attack
+        self.current_release_seconds = release
+        if active:
+            self.current_music_ratio = music
+            self.current_ambient_ratio = ambient
+        self._emit(active, music, ambient, now)
+
+    def _emit(self, active: bool, music: float, ambient: float,
+              now: float) -> None:
+        # On release, emit the last duck ratios (not 1.0): the mixer
+        # derives its release ramp span from the stored ratio.
+        emit_music = music if active else self.current_music_ratio
+        emit_ambient = ambient if active else self.current_ambient_ratio
+        state = (active, emit_music, emit_ambient,
+                 self.current_attack_seconds, self.current_release_seconds)
+        if state == self._emitted:
+            return
+        was_active = self._active
+        self._active = active
+        if active and not was_active:
+            self._active_since = now
+        elif not active:
+            self._active_since = None
+        self._emitted = state
         try:
-            self._on_gain_change(
-                s.music_duck_ratio if active else 1.0,
-                s.ambient_duck_ratio if active else 1.0,
-                active,
-            )
+            self._on_gain_change(emit_music, emit_ambient, active)
         except Exception as exc:  # noqa: BLE001 - recovery path, spec 5
-            # A broken mixer callback must not wedge the state machine;
-            # force release so volume recovers and record the error.
             self.last_callback_error = exc
             if active:
                 self._active = False
                 self._active_since = None
+                self._emitted = None
