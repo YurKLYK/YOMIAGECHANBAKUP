@@ -338,6 +338,43 @@ class TestDaveDiagnostics(unittest.TestCase):
         asyncio.run(connection.hook(None, {"op": 25, "d": {}}))
         self.assertEqual(seen, [binary, {"op": 25, "d": {}}])
 
+    def test_dave_binary_logging_passes_through(self):
+        import asyncio
+        adapter = self._adapter()
+        manager = adapter.TsukemonoDuckingManager(
+            get_settings=lambda gid: None,
+            get_mixer=lambda gid: None,
+        )
+        state = manager._state_for(456)
+        seen = []
+
+        class Ws:
+            async def received_binary_message(self, msg):
+                seen.append(("recv", msg))
+
+            async def send_binary(self, opcode, data):
+                seen.append(("send", opcode, data))
+
+        class VoiceClient:
+            ws = Ws()
+
+        vc = VoiceClient()
+        manager._install_dave_binary_logging(state, vc)
+        frame = b"\x00\x02\x19external-sender-bytes"
+        asyncio.run(vc.ws.received_binary_message(frame))
+        asyncio.run(vc.ws.send_binary(26, b"key-package"))
+        self.assertEqual(
+            seen, [("recv", frame), ("send", 26, b"key-package")]
+        )
+        # Detach restores originals.
+        manager._detach_voice_client(state)
+        self.assertNotIn(
+            "_tsukemono_wrapped",
+            vars(vc.ws).get("received_binary_message", object()).__dict__
+            if hasattr(vars(vc.ws).get("received_binary_message"), "__dict__")
+            else {},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

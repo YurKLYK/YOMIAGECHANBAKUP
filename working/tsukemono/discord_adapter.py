@@ -146,6 +146,120 @@ def _dave_state(connection: Any) -> tuple:
     )
 
 
+_DAVE_BINARY_CLASS_LOGGING = False
+
+
+def install_dave_binary_class_logging() -> bool:
+    """Class-level DAVE/MLS binary-frame logging (op/length only).
+
+    Gated by TSUKEMONO_DAVE_DEBUG=1. Instance-level wrapping at
+    attach time is too late: the initial MLS key-package send and
+    external-sender receive happen during connect, before
+    attach_voice_client runs. Patching the discord.py voice
+    websocket class once (diagnostic only) captures the full
+    sequence. Payloads are never logged or retained; originals are
+    called with identical arguments and exceptions propagate.
+    """
+    global _DAVE_BINARY_CLASS_LOGGING
+    if _DAVE_BINARY_CLASS_LOGGING:
+        return True
+    if os.environ.get("TSUKEMONO_DAVE_DEBUG", "").strip().lower() not in (
+        "1", "true", "on", "yes",
+    ):
+        return False
+    try:
+        from discord.gateway import DiscordVoiceWebSocket
+    except Exception:
+        logger.debug("tsukemono: dave binary logging unavailable", exc_info=True)
+        return False
+
+    def _guild_of(ws) -> Any:
+        try:
+            return ws._connection.guild.id
+        except Exception:
+            return None
+
+    original_received = DiscordVoiceWebSocket.received_binary_message
+    if not getattr(original_received, "_tsukemono_wrapped", False):
+        async def received_binary_message(self, msg):
+            op = msg[2] if isinstance(msg, (bytes, bytearray)) and len(msg) > 2 else None
+            transition_id = (
+                int.from_bytes(msg[3:5], "big")
+                if op in (29, 30) and len(msg) >= 5 else None
+            )
+            logger.info(
+                "tsukemono: dave binary recv guild=%s op=%s len=%s transition_id=%s",
+                _guild_of(self), op,
+                len(msg) if hasattr(msg, "__len__") else None,
+                transition_id,
+            )
+            try:
+                await original_received(self, msg)
+            except Exception:
+                logger.warning(
+                    "tsukemono: dave binary recv handler failed guild=%s op=%s",
+                    _guild_of(self), op, exc_info=True,
+                )
+                raise
+            session = getattr(getattr(self, "_connection", None), "dave_session", None)
+            logger.info(
+                "tsukemono: dave binary recv done guild=%s op=%s dave_state=%s "
+                "session_status=%s epoch=%s",
+                _guild_of(self), op,
+                _dave_state(getattr(self, "_connection", None)),
+                getattr(session, "status", None),
+                getattr(session, "epoch", None),
+            )
+
+        received_binary_message._tsukemono_wrapped = True  # type: ignore[attr-defined]
+        DiscordVoiceWebSocket.received_binary_message = received_binary_message  # type: ignore[method-assign]
+    original_send = DiscordVoiceWebSocket.send_binary
+    if not getattr(original_send, "_tsukemono_wrapped", False):
+        async def send_binary(self, opcode, data):
+            logger.info(
+                "tsukemono: dave binary send guild=%s op=%s len=%s",
+                _guild_of(self), opcode,
+                len(data) if hasattr(data, "__len__") else None,
+            )
+            await original_send(self, opcode, data)
+
+        send_binary._tsukemono_wrapped = True  # type: ignore[attr-defined]
+        DiscordVoiceWebSocket.send_binary = send_binary  # type: ignore[method-assign]
+    original_received_json = DiscordVoiceWebSocket.received_message
+    if not getattr(original_received_json, "_tsukemono_wrapped", False):
+        async def received_message(self, msg):
+            op = msg.get("op") if isinstance(msg, dict) else None
+            if isinstance(op, int) and 21 <= op <= 31:
+                data = msg.get("d") if isinstance(msg.get("d"), dict) else {}
+                logger.info(
+                    "tsukemono: dave json recv guild=%s op=%s "
+                    "transition_id=%s protocol_version=%s epoch=%s",
+                    _guild_of(self), op,
+                    data.get("transition_id"),
+                    data.get("protocol_version"),
+                    data.get("epoch"),
+                )
+            await original_received_json(self, msg)
+            if isinstance(op, int) and 21 <= op <= 31:
+                session = getattr(
+                    getattr(self, "_connection", None), "dave_session", None
+                )
+                logger.info(
+                    "tsukemono: dave json recv done guild=%s op=%s "
+                    "dave_state=%s session_status=%s epoch=%s",
+                    _guild_of(self), op,
+                    _dave_state(getattr(self, "_connection", None)),
+                    getattr(session, "status", None),
+                    getattr(session, "epoch", None),
+                )
+
+        received_message._tsukemono_wrapped = True  # type: ignore[attr-defined]
+        DiscordVoiceWebSocket.received_message = received_message  # type: ignore[method-assign]
+    _DAVE_BINARY_CLASS_LOGGING = True
+    logger.info("tsukemono: dave binary class logging installed")
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Per-guild state
 # ---------------------------------------------------------------------------
@@ -172,6 +286,12 @@ class _GuildState:
     wrapped_ws: Any = None
     wrapped_ws_hook: Any = None
     original_ws_hook: Any = None
+    # DAVE binary-frame diagnostic wrappers (op/length logging only).
+    wrapped_binary_ws: Any = None
+    original_received_binary: Any = None
+    wrapped_received_binary: Any = None
+    original_send_binary: Any = None
+    wrapped_send_binary: Any = None
     warned_no_mixer_method: bool = False
     last_gain_active: bool | None = None
     # Event-driven controller ticking (see GuildDuckingController.tick).
@@ -239,6 +359,7 @@ class TsukemonoDuckingManager:
         # controller is closed/rebuilt, e.g. TsukemonoStore.save_stats.
         self._on_stats = on_stats
         self._guilds: dict[int, _GuildState] = {}
+        install_dave_binary_class_logging()
 
     # -- introspection ----------------------------------------------------
 
@@ -636,6 +757,12 @@ class TsukemonoDuckingManager:
         self._detach_voice_client(state)
         state.voice_client = voice_client
         self.ensure_controller(guild_id)
+        # DAVE binary logging runs in both modes (also under the
+        # packet-detection A/B switch): op/length only, payload is
+        # never logged or retained, original called unchanged.
+        # Skipped when class-level logging already covers it.
+        if not _DAVE_BINARY_CLASS_LOGGING:
+            self._install_dave_binary_logging(state, voice_client)
         if not packet_detection_enabled():
             state.packet_detection_ok = False
             logger.info(
@@ -746,6 +873,16 @@ class TsukemonoDuckingManager:
                 state.wrapped_ws._hook = state.original_ws_hook
         except Exception:
             logger.debug("tsukemono: ws hook restore failed", exc_info=True)
+        # Restore DAVE binary diagnostic wrappers.
+        try:
+            ws = state.wrapped_binary_ws
+            if ws is not None:
+                if getattr(ws, "received_binary_message", None) is state.wrapped_received_binary:
+                    ws.received_binary_message = state.original_received_binary
+                if getattr(ws, "send_binary", None) is state.wrapped_send_binary:
+                    ws.send_binary = state.original_send_binary
+        except Exception:
+            logger.debug("tsukemono: binary wrapper restore failed", exc_info=True)
         state.voice_client = None
         state.connection = None
         state.socket_listener = None
@@ -755,7 +892,80 @@ class TsukemonoDuckingManager:
         state.wrapped_ws = None
         state.wrapped_ws_hook = None
         state.original_ws_hook = None
+        state.wrapped_binary_ws = None
+        state.original_received_binary = None
+        state.wrapped_received_binary = None
+        state.original_send_binary = None
+        state.wrapped_send_binary = None
         state.ssrc_by_user.clear()
+
+    def _install_dave_binary_logging(self, state: _GuildState, voice_client) -> None:
+        """Log DAVE/MLS binary frames (opcode + length only).
+
+        Binary MLS frames (25 external sender, 27 proposals, 29
+        announce commit, 30 welcome; outbound 26 key package, 28
+        commit/welcome) bypass the voice-ws JSON hook, so without
+        this there is no evidence whether they arrive at all. The
+        payload is never logged or retained; originals are called
+        with identical arguments and exceptions propagate unchanged
+        (after logging), preserving discord.py behavior.
+        """
+        ws = getattr(voice_client, "ws", None)
+        if ws is None:
+            return
+        guild_id = state.guild_id
+        try:
+            original_received = getattr(ws, "received_binary_message", None)
+            if callable(original_received) and not getattr(
+                original_received, "_tsukemono_wrapped", False
+            ):
+                async def received_binary_message(msg, _orig=original_received):
+                    op = msg[2] if isinstance(msg, (bytes, bytearray)) and len(msg) > 2 else None
+                    logger.info(
+                        "tsukemono: dave binary recv guild=%s op=%s len=%s",
+                        guild_id, op, len(msg) if hasattr(msg, "__len__") else None,
+                    )
+                    try:
+                        result = _orig(msg)
+                        if inspect.isawaitable(result):
+                            await result
+                    except Exception:
+                        logger.warning(
+                            "tsukemono: dave binary recv handler failed "
+                            "guild=%s op=%s", guild_id, op, exc_info=True,
+                        )
+                        raise
+                    self._log_dave_state(state, f"binary-op{op}")
+
+                received_binary_message._tsukemono_wrapped = True  # type: ignore[attr-defined]
+                ws.received_binary_message = received_binary_message
+                state.original_received_binary = original_received
+                state.wrapped_received_binary = received_binary_message
+                state.wrapped_binary_ws = ws
+            original_send = getattr(ws, "send_binary", None)
+            if callable(original_send) and not getattr(
+                original_send, "_tsukemono_wrapped", False
+            ):
+                async def send_binary(opcode, data, _orig=original_send):
+                    logger.info(
+                        "tsukemono: dave binary send guild=%s op=%s len=%s",
+                        guild_id, opcode,
+                        len(data) if hasattr(data, "__len__") else None,
+                    )
+                    result = _orig(opcode, data)
+                    if inspect.isawaitable(result):
+                        await result
+
+                send_binary._tsukemono_wrapped = True  # type: ignore[attr-defined]
+                ws.send_binary = send_binary
+                state.original_send_binary = original_send
+                state.wrapped_send_binary = send_binary
+                state.wrapped_binary_ws = ws
+        except Exception:
+            logger.debug(
+                "tsukemono: dave binary logging install failed guild=%s",
+                guild_id, exc_info=True,
+            )
 
     def _log_dave_state(self, state: _GuildState, reason: str) -> tuple:
         connection = state.connection
@@ -871,8 +1081,14 @@ class TsukemonoDuckingManager:
             # This hook runs after discord.py's own handling, so the
             # logged state is post-op. Binary MLS frames (external
             # sender/proposals/commit/welcome) never reach this hook.
+            data = msg.get("d") if isinstance(msg.get("d"), dict) else {}
             logger.info(
-                "tsukemono: voice gateway dave op=%s guild=%s", op, guild_id
+                "tsukemono: voice gateway dave op=%s guild=%s "
+                "transition_id=%s protocol_version=%s epoch=%s",
+                op, guild_id,
+                data.get("transition_id"),
+                data.get("protocol_version"),
+                data.get("epoch"),
             )
             self._log_dave_state(state, f"op{op}")
             return
