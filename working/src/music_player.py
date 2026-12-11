@@ -6,10 +6,12 @@ import logging
 import re
 import shlex
 import socket
+import subprocess
 import time
 import unicodedata
 from collections import deque
 from dataclasses import dataclass, field
+from functools import lru_cache
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlparse
 
@@ -23,6 +25,34 @@ from src import bgmore_loop
 
 
 logger = logging.getLogger(__name__)
+
+# ffmpeg 5.1 (Debian 12) の http プロトコルには無い新しい再接続オプション。
+# 対応していない ffmpeg に渡すと起動直後に "Unrecognized option" で終了するため、
+# 対応可否を一度だけ調べてキャッシュし、対応時のみ付ける。
+_EXTENDED_RECONNECT_OPTIONS = ("reconnect_max_retries", "reconnect_delay_total_max")
+
+
+@lru_cache(maxsize=4)
+def _ffmpeg_supports_extended_reconnect(ffmpeg_path):
+    try:
+        result = subprocess.run(
+            [ffmpeg_path or "ffmpeg", "-hide_banner", "-h", "protocol=http"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    help_text = result.stdout + result.stderr
+    return all(name in help_text for name in _EXTENDED_RECONNECT_OPTIONS)
+
+
+def music_before_options(ffmpeg_path):
+    options = (
+        "-rw_timeout 20000000 -reconnect 1 -reconnect_streamed 1 "
+        "-reconnect_on_network_error 1 -reconnect_delay_max 5"
+    )
+    if _ffmpeg_supports_extended_reconnect(ffmpeg_path):
+        options += " -reconnect_max_retries 6 -reconnect_delay_total_max 30"
+    return options
 
 
 @dataclass
@@ -1238,11 +1268,7 @@ class MusicPlayer:
         headers = ""
         if self.current.http_headers:
             headers = ui_join("", (ui('ui.6bae744a7533', v0=key, v1=value) for key, value in self.current.http_headers.items()))
-        before_options = (
-            "-rw_timeout 20000000 -reconnect 1 -reconnect_streamed 1 "
-            "-reconnect_on_network_error 1 -reconnect_delay_max 5 "
-            "-reconnect_max_retries 6 -reconnect_delay_total_max 30"
-        )
+        before_options = music_before_options(self.ffmpeg_path)
         if headers:
             before_options += ui('ui.2d9513c1ef7e', v0=shlex.quote(headers))
         if local_path is not None:
