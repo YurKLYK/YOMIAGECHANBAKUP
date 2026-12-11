@@ -3,6 +3,7 @@
 from array import array
 from collections import deque
 import logging
+import os
 from threading import RLock
 import sys
 import time
@@ -20,6 +21,21 @@ PCM_FRAME_BYTES = 3840  # 20 ms of 48 kHz, stereo, signed 16-bit PCM.
 _FRAME_SECONDS = 0.02
 _pcm_taps = {}
 _pcm_taps_lock = RLock()
+
+# Diagnostic only: YOMIAGE_AUDIO_RMS_DEBUG=1 logs per-layer RMS every
+# ~5 s of frames so silent-playback reports can be split into
+# source/mixer/transport causes. Off by default; read() stays cheap.
+_RMS_DEBUG = os.environ.get("YOMIAGE_AUDIO_RMS_DEBUG") == "1"
+_RMS_LOG_EVERY_FRAMES = 250
+
+
+def _frame_rms(data):
+    if not data:
+        return 0.0
+    samples = np.frombuffer(data[: len(data) - len(data) % 2], dtype="<i2")
+    if samples.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(samples.astype(np.float64) ** 2)))
 
 
 def register_pcm_tap(guild_id, callback):
@@ -102,6 +118,7 @@ class MusicSpeechMixer(discord.AudioSource):
         self._external_ambient_ratio_current = 1.0
         self._external_attack_seconds = 0.15
         self._external_release_seconds = 0.8
+        self._rms_debug_frames = 0
 
     def is_opus(self):
         return False
@@ -536,6 +553,25 @@ class MusicSpeechMixer(discord.AudioSource):
         else:
             self._last_active_frame_at = None
         _emit_pcm_tap(self.guild_id, frame)
+        if _RMS_DEBUG and (music or ambient or speeches):
+            self._rms_debug_frames += 1
+            if self._rms_debug_frames >= _RMS_LOG_EVERY_FRAMES:
+                self._rms_debug_frames = 0
+                logger.info(
+                    "audio rms debug: guild=%s music_rms=%.1f ambient_rms=%.1f "
+                    "final_rms=%.1f gain=%.3f music_volume=%.3f "
+                    "external_music_ratio=%.3f external_ambient_ratio=%.3f "
+                    "speeches=%d",
+                    self.guild_id,
+                    _frame_rms(music),
+                    _frame_rms(ambient),
+                    _frame_rms(frame),
+                    gain,
+                    self.music_volume,
+                    external_music_ratio,
+                    external_ambient_ratio,
+                    len(speeches),
+                )
         return frame
 
     def cleanup(self):

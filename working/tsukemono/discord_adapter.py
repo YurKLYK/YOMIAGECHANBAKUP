@@ -650,8 +650,18 @@ class TsukemonoDuckingManager:
             state.socket_listener = socket_listener
             self._install_speaking_hook(state, voice_client, connection)
             state.packet_detection_ok = True
+            # Diagnostic: encryption/DAVE state at attach time, so a
+            # "speaking ring lit but silent" report can be split into
+            # transport-encryption vs mixer causes from logs alone.
+            dave_session = getattr(connection, "dave_session", None)
             logger.info(
-                "tsukemono: packet detection attached guild=%s", guild_id
+                "tsukemono: packet detection attached guild=%s "
+                "dave_protocol=%s dave_ready=%s can_encrypt=%s mode=%s",
+                guild_id,
+                getattr(connection, "dave_protocol_version", None),
+                getattr(dave_session, "ready", None),
+                getattr(connection, "can_encrypt", None),
+                getattr(connection, "mode", None),
             )
             return True
         except Exception:
