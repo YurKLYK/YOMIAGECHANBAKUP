@@ -408,6 +408,7 @@ async def move_voice_channel(guild, channel, *, reason: str, validator=None):
         if voice is None or not voice.is_connected():
             raise RuntimeError(ui('ui.efba6a3fdc6c'))
         if voice.channel.id == channel.id:
+            _notify_tsukemono_attach(guild.id, voice)
             return voice
         logger.info("voice move requested: guild=%s from=%s to=%s reason=%s", guild.id, voice.channel.id, channel.id, reason)
         await voice.move_to(channel)

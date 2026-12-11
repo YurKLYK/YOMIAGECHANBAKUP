@@ -167,6 +167,7 @@ if __name__ == "__main__":
             config.rvc_disabled = True
             print(f"RVCに接続できないため無効化しました: {error}")
 
+    guild_tts_manager_module = guild_tts_manager
     guild_tts_manager = guild_tts_manager.guild_tts_manager()
     perf_monitor = performance_monitor.PerformanceMonitor(
         machine_id=config.performance_machine_id,
@@ -1019,6 +1020,15 @@ if __name__ == "__main__":
                 ),
                 "voice_state_checkpoint",
             )
+        if TSUKEMONO_MODE:
+            from tsukemono.guard import assert_no_tts_loaded
+
+            assert_no_tts_loaded()
+            if tsukemono_manager is not None:
+                for voice_client in list(client.voice_clients):
+                    guild = getattr(voice_client, "guild", None)
+                    if guild is not None:
+                        tsukemono_manager.attach_voice_client(guild.id, voice_client)
         if not getattr(client, "commands_synced", False):
             await tree.sync()
             client.commands_synced = True
@@ -1525,12 +1535,14 @@ if __name__ == "__main__":
                     seen.add(id(mixer))
                     found.append(mixer)
 
-            _add(guild_tts_manager.mixer_dict.get(guild_id))
-            _add(guild_tts_manager.blocked_mixer_dict.get(guild_id))
+            _add(guild_tts_manager_module.mixer_dict.get(guild_id))
+            _add(guild_tts_manager_module.blocked_mixer_dict.get(guild_id))
             player = music_players.get(guild_id)
             if player is not None:
                 _add(getattr(player, "mixer", None))
-            return found
+            listener_mixers = getattr(radio_manager, "listener_mixers", {}) or {}
+            _add(listener_mixers.get(guild_id))
+            return [mixer for mixer in found if not getattr(mixer, "closed", False)]
 
         def _tsukemono_primary_target(guild_id):
             settings = tsukemono_store.load_settings(guild_id)

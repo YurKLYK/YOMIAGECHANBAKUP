@@ -118,3 +118,9 @@ README-beta.md 参照。要点: β専用VM/ユーザー/鍵/Bot/DB、トーク�
 5. 外部Botを退出させ、音量が通常へ戻るか確認。βBot切断・再入室でも確認。
 6. ログ（`~/tsukemono/runtime/logs/yomiage.log`）で SSRC学習・パケット検知・フォールバック警告の有無を確認し、閾値（無音判定0.45秒等）と attack/release を一緒に微調整する。
 7. 可能なら複数VC同時接続で `ps`/cgroup のCPU・メモリを記録する。
+
+### 結線調査の追補反映
+- `guild_tts_manager` はモジュールからインスタンスへ同名で上書きされるため、ミキサー登録簿参照用に `guild_tts_manager_module` を退避し、音楽/環境音ミキサーに加えてラジオ受信 `listener_mixers` もダッキング対象に含めた。閉じたミキサーは除外する。
+- 既存スナップショットで `/setting` が `create_settings_view(..., congestion_observer=..., application_id=...)` と受け側シグネチャ不一致により TypeError になる問題を確認し、`src/settings_views.py` 側に任意引数を追加して解消した。
+- 同一VCへの移動要求でも attach 通知を出すようにし、on_ready 時点で既に接続済みのVCにも attach する。拡張ロード後にも TTS非ロードassertを再実行する。
+- 残る観察項目: ダッキング中に新規ミキサーが生成された場合、次のgain遷移までそのミキサーへダッキングが掛からない可能性、discord.py自動再接続で内部接続が差し替わった場合の再フック、ラジオ配信元ギルドで voice-recv sink と socket listener が同居するケース。
