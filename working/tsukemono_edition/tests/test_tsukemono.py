@@ -268,5 +268,76 @@ class TestNoTTSLoaded(unittest.TestCase):
         self.assertIn("OK []", proc.stdout)
 
 
+class TestDaveDiagnostics(unittest.TestCase):
+    def _adapter(self):
+        # Load working/tsukemono/discord_adapter.py directly: the
+        # tsukemono_edition/ copy is the docs snapshot, not runtime.
+        import importlib.util
+        path = (Path(__file__).resolve().parent.parent.parent
+                / "tsukemono" / "discord_adapter.py")
+        spec = importlib.util.spec_from_file_location("discord_adapter", path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
+
+    def test_packet_detection_env_switch(self):
+        import os
+        from unittest import mock
+        adapter = self._adapter()
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(adapter.packet_detection_enabled())
+        for value in ("0", "false", "off", "no"):
+            with mock.patch.dict(os.environ, {"TSUKEMONO_PACKET_DETECTION": value}):
+                self.assertFalse(adapter.packet_detection_enabled())
+
+    def test_dave_state_snapshot(self):
+        adapter = self._adapter()
+
+        class Session:
+            ready = True
+
+        class Connection:
+            dave_protocol_version = 1
+            dave_session = Session()
+            can_encrypt = True
+            mode = "aead_xchacha20_poly1305_rtpsize"
+
+        self.assertEqual(
+            adapter._dave_state(Connection()),
+            (1, True, True, "aead_xchacha20_poly1305_rtpsize"),
+        )
+        self.assertEqual(adapter._dave_state(None), (None, None, None, None))
+
+    def test_hook_passes_binary_and_original_untouched(self):
+        import asyncio
+        adapter = self._adapter()
+        manager = adapter.TsukemonoDuckingManager(
+            get_settings=lambda gid: None,
+            get_mixer=lambda gid: None,
+        )
+        state = manager._state_for(123)
+        seen = []
+
+        async def original(ws, msg):
+            seen.append(msg)
+
+        class Connection:
+            hook = staticmethod(original)
+
+        class Ws:
+            _hook = staticmethod(original)
+
+        class VoiceClient:
+            ws = Ws()
+
+        connection = Connection()
+        manager._install_speaking_hook(state, VoiceClient(), connection)
+        binary = b"\x00\x01\x1d mls-bytes"
+        asyncio.run(connection.hook(None, binary))
+        asyncio.run(connection.hook(None, {"op": 25, "d": {}}))
+        self.assertEqual(seen, [binary, {"op": 25, "d": {}}])
+
+
 if __name__ == "__main__":
     unittest.main()

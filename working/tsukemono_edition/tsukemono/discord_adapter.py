@@ -52,6 +52,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import os
 import time
 import re
 from dataclasses import dataclass, field, replace
@@ -125,6 +126,26 @@ def _parse_speaking_payload(payload: dict):
     return parse_speaking_payload(payload)
 
 
+def packet_detection_enabled() -> bool:
+    """A/B isolation switch: TSUKEMONO_PACKET_DETECTION=0 disables the
+    socket listener + voice-ws hook entirely (estimation-only ducking),
+    so silent-audio reports can split hook interference from DAVE."""
+    return os.environ.get("TSUKEMONO_PACKET_DETECTION", "1").strip().lower() not in (
+        "0", "false", "off", "no",
+    )
+
+
+def _dave_state(connection: Any) -> tuple:
+    """(protocol, session_ready, can_encrypt, mode) snapshot, defensive."""
+    session = getattr(connection, "dave_session", None)
+    return (
+        getattr(connection, "dave_protocol_version", None),
+        getattr(session, "ready", None),
+        getattr(connection, "can_encrypt", None),
+        getattr(connection, "mode", None),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Per-guild state
 # ---------------------------------------------------------------------------
@@ -155,6 +176,8 @@ class _GuildState:
     last_gain_active: bool | None = None
     # Event-driven controller ticking (see GuildDuckingController.tick).
     tick_task: Any = None
+    dave_watch_task: Any = None
+    last_dave_state: tuple | None = None
     wake_event: Any = None
     loop: Any = None
 
@@ -613,6 +636,17 @@ class TsukemonoDuckingManager:
         self._detach_voice_client(state)
         state.voice_client = voice_client
         self.ensure_controller(guild_id)
+        if not packet_detection_enabled():
+            state.packet_detection_ok = False
+            logger.info(
+                "tsukemono: packet detection disabled by "
+                "TSUKEMONO_PACKET_DETECTION guild=%s; estimation only "
+                "dave_state=%s",
+                guild_id,
+                _dave_state(getattr(voice_client, "_connection", None)),
+            )
+            self._start_dave_watch(state, voice_client)
+            return False
         self._scan_voice_members(state, voice_client)
         self._warn_if_self_deaf(state, voice_client)
         try:
@@ -650,9 +684,17 @@ class TsukemonoDuckingManager:
             state.socket_listener = socket_listener
             self._install_speaking_hook(state, voice_client, connection)
             state.packet_detection_ok = True
+            # Diagnostic: encryption/DAVE state at attach time, so a
+            # "speaking ring lit but silent" report can be split into
+            # transport-encryption vs mixer causes from logs alone.
+            state.last_dave_state = _dave_state(connection)
             logger.info(
-                "tsukemono: packet detection attached guild=%s", guild_id
+                "tsukemono: packet detection attached guild=%s "
+                "dave_protocol=%s dave_ready=%s can_encrypt=%s mode=%s",
+                guild_id,
+                *state.last_dave_state,
             )
+            self._start_dave_watch(state, voice_client)
             return True
         except Exception:
             state.packet_detection_ok = False
@@ -672,6 +714,9 @@ class TsukemonoDuckingManager:
             self._detach_voice_client(state)
 
     def _detach_voice_client(self, state: _GuildState) -> None:
+        if state.dave_watch_task is not None:
+            state.dave_watch_task.cancel()
+            state.dave_watch_task = None
         if state.connection is not None and state.socket_listener is not None:
             remove = getattr(state.connection, "remove_socket_listener", None)
             if callable(remove):
@@ -711,6 +756,65 @@ class TsukemonoDuckingManager:
         state.wrapped_ws_hook = None
         state.original_ws_hook = None
         state.ssrc_by_user.clear()
+
+    def _log_dave_state(self, state: _GuildState, reason: str) -> tuple:
+        connection = state.connection
+        if connection is None and state.voice_client is not None:
+            connection = getattr(state.voice_client, "_connection", None)
+        current = _dave_state(connection)
+        if current != state.last_dave_state:
+            logger.info(
+                "tsukemono: dave state guild=%s reason=%s "
+                "dave_protocol=%s dave_ready=%s can_encrypt=%s mode=%s",
+                state.guild_id,
+                reason,
+                *current,
+            )
+            state.last_dave_state = current
+        return current
+
+    def _start_dave_watch(self, state: _GuildState, voice_client) -> None:
+        """Log DAVE readiness for ~60s after attach.
+
+        dave_ready=False at attach is expected (MLS handshake runs
+        after SESSION_DESCRIPTION); what matters is whether
+        can_encrypt ever becomes True. Binary MLS frames never pass
+        through the voice-ws hook, so poll the session state on a
+        short bounded schedule and log transitions only.
+        """
+        if state.dave_watch_task is not None:
+            state.dave_watch_task.cancel()
+            state.dave_watch_task = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def watch() -> None:
+            try:
+                for delay in (1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 20.0):
+                    await asyncio.sleep(delay)
+                    if state.voice_client is not voice_client:
+                        return
+                    current = self._log_dave_state(state, "watch")
+                    if current[2]:  # can_encrypt
+                        logger.info(
+                            "tsukemono: dave ready guild=%s", state.guild_id
+                        )
+                        return
+                logger.warning(
+                    "tsukemono: dave still not ready ~60s after attach "
+                    "guild=%s dave_state=%s; outgoing opus is NOT "
+                    "DAVE-encrypted and receivers may hear silence",
+                    state.guild_id,
+                    state.last_dave_state,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("tsukemono: dave watch failed", exc_info=True)
+
+        state.dave_watch_task = loop.create_task(watch())
 
     def _install_speaking_hook(self, state: _GuildState, voice_client, connection) -> None:
         """Wrap the voice-ws hook to learn target SSRCs from OP5.
@@ -761,6 +865,16 @@ class TsukemonoDuckingManager:
         op = msg.get("op")
         state = self._guilds.get(int(guild_id))
         if state is None:
+            return
+        if isinstance(op, int) and 21 <= op <= 31:
+            # DAVE/MLS JSON ops (prepare/execute transition, epoch).
+            # This hook runs after discord.py's own handling, so the
+            # logged state is post-op. Binary MLS frames (external
+            # sender/proposals/commit/welcome) never reach this hook.
+            logger.info(
+                "tsukemono: voice gateway dave op=%s guild=%s", op, guild_id
+            )
+            self._log_dave_state(state, f"op{op}")
             return
         if op == 5:  # Speaking: SSRC mapping only, not start/stop.
             parsed = _parse_speaking_payload(msg)
