@@ -7,6 +7,7 @@ from src.custom_emojis import render as ui_emoji
 from src.discord_markdown import escape_markdown
 from src.i18n import ui, ui_join, ui_send, locale_context
 from src.menu_customization_views import MenuCustomizationView
+from src.tsukemono_mode import tsukemono_mode
 from src import speaker_pages
 
 
@@ -57,6 +58,16 @@ def _boost_label(status):
 
 def _personal_settings_embed(database, speaker_choices, guild_id, user_id, boost_status):
     """保存済みの個人設定と BOOST 状態をパネル表示へ変換する。"""
+    if tsukemono_mode():
+        return discord.Embed(
+            title=ui('ui.2c99b40c734f'),
+            description=(
+                "おひたしEditionでは読み上げの個人設定はありません。"
+                "表示言語とメニューのショートカットを変更できます。"
+                "音楽・環境音・ラジオはメニューから操作してください。"
+            ),
+            color=0x2B8A3E,
+        )
     current = database.get_user_voice_settings(guild_id, user_id)
     source = ui('ui.db3ed5c67df8') if current["has_override"] else ui('ui.444a691324fe')
     embed = discord.Embed(
@@ -234,7 +245,8 @@ def create_personal_settings_panel(
             self.boost_status = dict(boost_status) if boost_status else None
             self.page = speaker_pages.page_for(speaker_choices, database.get_user_voice_settings(guild_id, user_id)["speaker"])
             self.speaker_select = PersonalSpeakerSelect(self.page)
-            self.add_item(self.speaker_select)
+            if not tsukemono_mode():
+                self.add_item(self.speaker_select)
             from src.language_views import LanguageSelect
 
             async def refresh_language(interaction):
@@ -248,7 +260,11 @@ def create_personal_settings_panel(
             language_select.row = 4
             self.add_item(language_select)
             self._update_boost_button()
-            if len(speaker_choices) > speaker_pages.PAGE_SIZE:
+            if tsukemono_mode():
+                # 話者・速度/ピッチ・辞書・BOOST・音声リセットは出さない。
+                for item in (self.tuning, self.dictionary, self.boost, self.reset):
+                    self.remove_item(item)
+            if not tsukemono_mode() and len(speaker_choices) > speaker_pages.PAGE_SIZE:
                 self.add_item(SpeakerPageButton(-1))
                 self.add_item(SpeakerPageButton(1))
                 self.sync_speaker_page()
@@ -282,16 +298,25 @@ def create_personal_settings_panel(
         @discord.ui.button(label=ui('ui.22b9f74b39f3'), emoji=ui_emoji("🎛️"), style=discord.ButtonStyle.secondary, row=1)
         @locale_context
         async def tuning(self, interaction: discord.Interaction, _button):
+            if tsukemono_mode():
+                await ui_send(interaction.response.send_message, "この設定はおひたしEditionでは使えません。", ephemeral=True)
+                return
             await ui_send(interaction.response.send_modal, PersonalTuningModal(self))
 
         @discord.ui.button(label=ui('ui.45e061500a82'), emoji=ui_emoji("📖"), style=discord.ButtonStyle.secondary, row=1)
         @locale_context
         async def dictionary(self, interaction: discord.Interaction, _button):
+            if tsukemono_mode():
+                await ui_send(interaction.response.send_message, "この設定はおひたしEditionでは使えません。", ephemeral=True)
+                return
             await ui_send(interaction.response.send_message, embed=_dictionary_embed(database, guild_id, user_id), view=PersonalDictionaryView(), ephemeral=True)
 
         @discord.ui.button(label=ui('ui.5a1509a1d32b'), emoji=ui_emoji("🚀"), style=discord.ButtonStyle.success, row=1)
         @locale_context
         async def boost(self, interaction: discord.Interaction, _button):
+            if tsukemono_mode():
+                await ui_send(interaction.response.send_message, "この設定はおひたしEditionでは使えません。", ephemeral=True)
+                return
             action = "release" if self.boost_status and self.boost_status.get("assigned") else "assign"
             await ui_send(interaction.response.defer)
             try:
@@ -337,6 +362,9 @@ def create_personal_settings_panel(
         @discord.ui.button(label=ui('ui.91a5ee41b051'), emoji=ui_emoji("↩️"), style=discord.ButtonStyle.secondary, row=1)
         @locale_context
         async def reset(self, interaction: discord.Interaction, _button):
+            if tsukemono_mode():
+                await ui_send(interaction.response.send_message, "この設定はおひたしEditionでは使えません。", ephemeral=True)
+                return
             database.clear_user_voice_settings(guild_id, user_id)
             defaults = database.get_user_voice_settings(guild_id, user_id)
             updated_embed, updated_view = create_personal_settings_panel(

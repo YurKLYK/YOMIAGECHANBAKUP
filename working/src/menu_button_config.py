@@ -3,6 +3,7 @@
 # サーバー設定の選択肢とメニューのショートカットボタンで共有する。
 from src.custom_emojis import render as ui_emoji
 from src.i18n import ui
+from src.tsukemono_mode import tsukemono_mode
 
 
 SETTING_OPTIONS = (
@@ -54,6 +55,8 @@ MENU_BUTTONS.update({
     "radio_listen": ("ラジオを聞く", "📻"),
     "radio_manage": ("自分の局を管理", "🎶"),
     "vote": ("投票特典", "✅"),
+    # Tsukemono Edition 専用。通常モードでは候補にも出さない。
+    "ducking_settings": ("ダッキング設定", "🎚️"),
 })
 BUTTON_LABELS = {key: item[0] for key, item in MENU_BUTTONS.items()}
 BUTTON_EMOJIS = {key: item[1] for key, item in MENU_BUTTONS.items()}
@@ -62,14 +65,67 @@ for option in SETTING_OPTIONS:
     BUTTON_EMOJIS[ui('ui.3c9bcd8196fe', v0=option['value'])] = option['emoji']
 ALL_BUTTON_ORDER = tuple(BUTTON_LABELS)
 DEFAULT_BUTTON_ORDER = ("join", "music", "ambient", "music_mix_join", "radio_listen", "radio_start", "leave", "menu_customization", "web")
+TSUKEMONO_DEFAULT_BUTTON_ORDER = ("music", "ambient", "music_mix_join", "radio_listen", "radio_start", "leave", "ducking_settings", "menu_customization")
+
+# Tsukemono Edition では読み上げ前提の項目を出さない（候補からも除く）。
+TSUKEMONO_HIDDEN_MENU_BUTTONS = frozenset({"join", "say", "web", "vote"})
+TSUKEMONO_HIDDEN_SETTING_VALUES = frozenset({
+    "tts_engine", "voice", "speech_volume", "read_channel", "overlap",
+    "voice_message", "message_sources", "emoji_names",
+    "bert_pronunciation", "user_mute", "music_title", "dictionary",
+    "global_dictionary", "pinned_menu", "ccfolia",
+})
 
 
-def default_layout():
-    return {"order": list(ALL_BUTTON_ORDER),
-            "hidden": [key for key in ALL_BUTTON_ORDER if key not in DEFAULT_BUTTON_ORDER]}
+def _mode(tsukemono):
+    return tsukemono_mode() if tsukemono is None else bool(tsukemono)
 
 
-def validate_layout(layout):
+def setting_button_key(value):
+    """サーバー設定ショートカットのボタンキー。"""
+    return ui('ui.3c9bcd8196fe', v0=value)
+
+
+def visible_setting_options(tsukemono=None):
+    """現在のモードで表示してよいサーバー設定の選択肢。"""
+    if not _mode(tsukemono):
+        return SETTING_OPTIONS
+    return tuple(
+        option for option in SETTING_OPTIONS
+        if option["value"] not in TSUKEMONO_HIDDEN_SETTING_VALUES
+    )
+
+
+def available_button_order(tsukemono=None):
+    """現在のモードでショートカット候補にしてよいボタン一覧。"""
+    if _mode(tsukemono):
+        hidden = TSUKEMONO_HIDDEN_MENU_BUTTONS | {
+            setting_button_key(value)
+            for value in TSUKEMONO_HIDDEN_SETTING_VALUES
+        }
+        return tuple(key for key in ALL_BUTTON_ORDER if key not in hidden)
+    return tuple(key for key in ALL_BUTTON_ORDER if key != "ducking_settings")
+
+
+def default_button_order(tsukemono=None):
+    if _mode(tsukemono):
+        return TSUKEMONO_DEFAULT_BUTTON_ORDER
+    return DEFAULT_BUTTON_ORDER
+
+
+def default_layout(tsukemono=None):
+    available = available_button_order(tsukemono)
+    defaults = default_button_order(tsukemono)
+    if _mode(tsukemono):
+        # 音響系を先頭に寄せた並びをそのまま初期レイアウトにする。
+        order = list(defaults) + [key for key in available if key not in defaults]
+    else:
+        order = list(available)
+    return {"order": order,
+            "hidden": [key for key in available if key not in defaults]}
+
+
+def validate_layout(layout, tsukemono=None):
     if not isinstance(layout, dict) or set(layout) != {"order", "hidden"}:
         raise ValueError(ui('ui.47e089e2cd70'))
     order, hidden = layout["order"], layout["hidden"]
@@ -77,16 +133,25 @@ def validate_layout(layout):
         not isinstance(order, list) or not isinstance(hidden, list)
         or not all(isinstance(key, str) for key in (*order, *hidden))
         or len(order) != len(set(order))
-        or not {"join", "music", "leave", "web"}.issubset(order)
         or not set(order).issubset(ALL_BUTTON_ORDER)
         or len(hidden) != len(set(hidden))
         or not set(hidden).issubset(ALL_BUTTON_ORDER)
     ):
         raise ValueError(ui('ui.d69313b2048d'))
-    # 保存済みの並び順は維持し、新項目は非表示の候補として末尾へ追加する。
-    missing = [key for key in ALL_BUTTON_ORDER if key not in order]
-    return {"order": list(order) + missing,
-            "hidden": list(hidden) + [key for key in missing if key not in hidden]}
+    available = available_button_order(tsukemono)
+    if not _mode(tsukemono) and not {"join", "music", "leave", "web"}.issubset(order):
+        raise ValueError(ui('ui.d69313b2048d'))
+    # 別モードで保存されたレイアウトでも壊れないよう、現在のモードで
+    # 使えないボタンは落とし、不足分は非表示の候補として末尾へ追加する。
+    # ただし Tsukemono のダッキング設定だけは既存レイアウトでも見せる。
+    kept_order = [key for key in order if key in available]
+    kept_hidden = [key for key in hidden if key in available]
+    missing = [key for key in available if key not in kept_order]
+    return {"order": kept_order + missing,
+            "hidden": kept_hidden + [
+                key for key in missing
+                if key not in kept_hidden and key != "ducking_settings"
+            ]}
 
 
 # 絵文字レンダラーへ渡すのは、Bot 側で定義した固定の記号だけにする。

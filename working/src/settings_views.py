@@ -6,7 +6,11 @@ from src.custom_emojis import render as ui_emoji
 from src.i18n import ui, ui_join, ui_send, locale_context
 from src.global_dictionary_views import GlobalDictionaryReviewView
 from src.ccfolia_key_views import CCFoliaKeyView
-from src.menu_button_config import SETTING_OPTIONS, button_emoji
+from src.menu_button_config import (
+    TSUKEMONO_HIDDEN_SETTING_VALUES, button_emoji,
+    visible_setting_options,
+)
+from src.tsukemono_mode import tsukemono_mode
 from src import speaker_pages
 from src.trigger_permissions import can_manage_triggers
 
@@ -1281,6 +1285,13 @@ def create_settings_view(
             await request_audio_upload(interaction, "ccfolia_fumble", "fumble")
 
     async def _open_setting_action(interaction, action):
+        if tsukemono_mode() and action in TSUKEMONO_HIDDEN_SETTING_VALUES:
+            await ui_send(
+                interaction.response.send_message,
+                "この設定はおひたしEditionでは使えません。",
+                ephemeral=True,
+            )
+            return
         if action == "radio":
             if radio_manager is None:
                 await interaction.response.send_message("ラジオ設定は現在利用できません。", ephemeral=True)
@@ -1406,7 +1417,7 @@ def create_settings_view(
                 max_values=1,
                 options=[
                     discord.SelectOption(**{**option, "emoji": button_emoji(ui('ui.3c9bcd8196fe', v0=option['value']))})
-                    for option in SETTING_OPTIONS
+                    for option in visible_setting_options()
                 ],
             )
 
@@ -1418,7 +1429,7 @@ def create_settings_view(
         async def run_action(self, interaction, action):
             if not await is_admin(interaction):
                 return
-            if action not in {option["value"] for option in SETTING_OPTIONS}:
+            if action not in {option["value"] for option in visible_setting_options()}:
                 await ui_send(interaction.response.send_message, ui('ui.5ab40704e6c8'), ephemeral=True)
                 return
             await _open_setting_action(interaction, action)
@@ -1433,13 +1444,14 @@ def create_settings_view(
             self.setting_select = SettingSelect()
             self.message = None
             self.add_item(self.setting_select)
-            self.add_item(
-                discord.ui.Button(
-                    label=ui('ui.2e759e930034'),
-                    emoji=ui_emoji("🌐"),
-                    url="https://yomiagechan.party/dashboard/",
+            if not tsukemono_mode():
+                self.add_item(
+                    discord.ui.Button(
+                        label=ui('ui.2e759e930034'),
+                        emoji=ui_emoji("🌐"),
+                        url="https://yomiagechan.party/dashboard/",
+                    )
                 )
-            )
 
         async def on_timeout(self):
             self.setting_select.disabled = True

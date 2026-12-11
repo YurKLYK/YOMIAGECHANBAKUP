@@ -8,7 +8,7 @@ import discord
 import pytest
 
 from src import user_data_db as db, voice_views
-from src.menu_button_config import ALL_BUTTON_ORDER, BUTTON_LABELS, SETTING_OPTIONS, DEFAULT_BUTTON_ORDER, default_layout, validate_layout
+from src.menu_button_config import BUTTON_LABELS, SETTING_OPTIONS, DEFAULT_BUTTON_ORDER, available_button_order, default_layout, validate_layout
 from src.menu_customization_views import MenuCustomizationView
 from src.menu_handlers import create_menu_handlers
 from src.personal_settings_views import create_personal_settings_panel
@@ -303,7 +303,7 @@ def test_all_menu_and_setting_entries_are_available_as_buttons(database):
             if editor.next.disabled:
                 break
             await editor.next.callback(interaction())
-        assert candidates == set(ALL_BUTTON_ORDER)
+        assert candidates == set(available_button_order())
         key = editor.target.options[-1].value
         editor.target._values = [key]
         await editor.target.callback(interaction())
@@ -315,7 +315,7 @@ def test_all_menu_and_setting_entries_are_available_as_buttons(database):
 
 def test_all_visible_buttons_paginate_without_discord_component_overflow():
     async def run():
-        layout = {'order': list(ALL_BUTTON_ORDER), 'hidden': []}
+        layout = {'order': list(available_button_order()), 'hidden': []}
         view = menu_view(button_layout=layout, owner_id=42, owner_guild_id=1)
         seen = []
         while True:
@@ -332,7 +332,7 @@ def test_all_visible_buttons_paginate_without_discord_component_overflow():
             next_button = next(b for b in view.children if getattr(b, 'label', '').startswith('次のページ'))
             await next_button.callback(interaction())
         unavailable = {'ambient', 'radio_start', 'radio_listen', 'radio_manage', 'music_mix_join', 'status', 'vote', 'menu_customization'}
-        assert seen == [BUTTON_LABELS[key] for key in ALL_BUTTON_ORDER if key not in unavailable]
+        assert seen == [BUTTON_LABELS[key] for key in available_button_order() if key not in unavailable]
     asyncio.run(run())
 
 
@@ -375,4 +375,4 @@ def test_legacy_saved_json_keeps_visible_order_and_hides_new_candidates(database
         conn.execute('INSERT INTO user_menu_buttons VALUES(?, ?)', (42, json.dumps(legacy)))
     current = database.get_user_menu_buttons(42)
     assert [key for key in current['order'] if key not in current['hidden']] == ['leave', 'join', 'music']
-    assert set(current['order']) == set(ALL_BUTTON_ORDER)
+    assert set(current['order']) == set(available_button_order())

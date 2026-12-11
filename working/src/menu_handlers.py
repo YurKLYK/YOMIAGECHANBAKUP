@@ -6,6 +6,7 @@ import sqlite3
 import discord
 
 from src.i18n import ui, ui_send, locale_context
+from src.tsukemono_mode import tsukemono_mode
 
 
 logger = logging.getLogger(__name__)
@@ -80,6 +81,8 @@ def create_menu_handlers(
     congestion_observer=None,
     congestion_admission=None,
     application_id=None,
+    ducking_settings=None,
+    ducking_status=None,
 ):
     """公開・固定メニューの表示と永続 View 登録に使う操作を返す。"""
     async def personal_layout(user_id):
@@ -127,9 +130,41 @@ def create_menu_handlers(
         voice = guild.voice_client
         if voice is None or not voice.is_connected():
             status = "接続先：なし / 再生状態：停止中"
+            if tsukemono_mode() and ducking_status is not None:
+                try:
+                    ducking_line = ducking_status(guild.id)
+                except Exception:
+                    logger.exception("Tsukemono ducking status unavailable")
+                    ducking_line = None
+                if ducking_line:
+                    status += "\n" + ducking_line
             return status + ("\n" + congestion_notice if congestion_notice else "")
         channel = getattr(voice, "channel", None)
         destination = channel.mention if channel is not None else "不明"
+        if tsukemono_mode():
+            lines = [f"接続先：{destination}"]
+            player = (music_players or {}).get(guild.id)
+            current = getattr(player, "current", None)
+            if guild.id in music_mode_guilds or guild.id in mixed_mode_guilds:
+                lines.append(f"音楽：{str(getattr(current, 'title', 'なし'))[:100] if current else 'なし'}")
+                lines.append(f"待機中：{len(getattr(player, 'queue', ()))}曲" if player else "待機中：0曲")
+            if ambient_registry is not None:
+                ambient = ambient_registry.engines.get(guild.id)
+                if ambient:
+                    layers = ambient.status()["layers"]
+                    if layers:
+                        lines.append(f"環境音：{len(layers)}レイヤー再生中")
+            if ducking_status is not None:
+                try:
+                    ducking_line = ducking_status(guild.id)
+                except Exception:
+                    logger.exception("Tsukemono ducking status unavailable")
+                    ducking_line = None
+                if ducking_line:
+                    lines.append(ducking_line)
+            if congestion_notice:
+                lines.append(congestion_notice)
+            return "\n".join(lines)
         mode = _menu_mode(interaction, music_mode_guilds, mixed_mode_guilds, pinned=False)
         lines = [f"接続先：{destination}", f"モード：{mode}"]
         player = (music_players or {}).get(guild.id)
@@ -308,7 +343,7 @@ def create_menu_handlers(
             ambient_menu=ambient_menu,
             music_mix_join=music_mix_join_command,
             status=status_menu,
-            vote=vote_command,
+            vote=None if tsukemono_mode() else vote_command,
             timer=timer_command,
             radio_start=radio_menu if radio_manager is not None else None,
             radio_listen=radio_listen_menu if radio_manager is not None else None,
@@ -318,6 +353,7 @@ def create_menu_handlers(
             settings_action=setting_shortcut,
             menu_customization=menu_customization,
             personal_menu=personal_menu if not pinned else None,
+            ducking_settings=ducking_settings if tsukemono_mode() else None,
             help_callback=help_command,
             feedback=None if pinned else feedback_cog.open_feedback_modal,
             letter_menu=letter_service.open_menu if letter_service is not None else None,
@@ -373,7 +409,10 @@ def create_menu_handlers(
             ui('ui.8f99b5f7c588'),
             (
                 status_text(interaction)
-                + ui('ui.65f75135f166')
+                + (
+                    "\n音楽・環境音・ラジオの操作はこちらから。外部読み上げBotの読み上げ中は、ダッキング設定に合わせて音量を下げます。"
+                    if tsukemono_mode() else ui('ui.65f75135f166')
+                )
                 + (
                     ui('ui.5e3a2949d429')
                     if interaction.guild is not None

@@ -4,7 +4,12 @@ import discord
 
 from src.custom_emojis import render as ui_emoji
 from src.i18n import ui, ui_send, locale_context
-from src.menu_button_config import BUTTON_LABELS, button_emoji, DEFAULT_BUTTON_ORDER, validate_layout
+from src.menu_button_config import (
+    BUTTON_LABELS, TSUKEMONO_HIDDEN_MENU_BUTTONS,
+    TSUKEMONO_HIDDEN_SETTING_VALUES, available_button_order, button_emoji,
+    default_button_order, validate_layout,
+)
+from src.tsukemono_mode import tsukemono_mode
 
 
 def create_command_menu_view(
@@ -31,6 +36,7 @@ def create_command_menu_view(
     settings_action=None,
     menu_customization=None,
     personal_menu=None,
+    ducking_settings=None,
     show_settings=False,
     show_personal_settings=True,
     show_say=True,
@@ -43,6 +49,14 @@ def create_command_menu_view(
     owner_guild_id=None,
 ) -> discord.ui.View:
     """操作メニューとその Modal を、渡されたコマンドへ接続する。"""
+    tsukemono = tsukemono_mode()
+    if tsukemono:
+        # 読み上げ前提の入口は Tsukemono では出さない（古い部品対策は
+        # run_action 側でも行う）。
+        show_say = False
+        show_web_settings = False
+        vote = None
+        confirm_reading_switch = False
 
     if button_layout is not None:
         button_layout = validate_layout(button_layout)
@@ -173,7 +187,13 @@ def create_command_menu_view(
     class MenuSelect(discord.ui.Select):
         def __init__(self):
             options = [
-                discord.SelectOption(
+                discord.SelectOption(label=ui('ui.6376c974631e'), value="music", emoji=ui_emoji("🎵"), description=ui('ui.2624b282337c')),
+                discord.SelectOption(label=ui('ui.89c25303ace0'), value="timer", emoji=ui_emoji("⏱️"), description=ui('ui.1cee86443891')),
+                discord.SelectOption(label=ui('ui.c38ffdc43144'), value="help", emoji=ui_emoji("❓"), description=ui('ui.5167f3ae0597')),
+                discord.SelectOption(label=ui('ui.ed21379a122c'), value="leave", emoji=ui_emoji("🚪"), description=ui('ui.7884c719520d')),
+            ]
+            if not tsukemono:
+                options.insert(0, discord.SelectOption(
                     label=(
                         ui('ui.d6cf4c124398')
                         if confirm_reading_switch
@@ -186,26 +206,27 @@ def create_command_menu_view(
                         if confirm_reading_switch
                         else ui('ui.26de45791cf1')
                     ),
-                ),
-                discord.SelectOption(label=ui('ui.6376c974631e'), value="music", emoji=ui_emoji("🎵"), description=ui('ui.2624b282337c')),
-                discord.SelectOption(label=ui('ui.89c25303ace0'), value="timer", emoji=ui_emoji("⏱️"), description=ui('ui.1cee86443891')),
-                discord.SelectOption(label=ui('ui.c38ffdc43144'), value="help", emoji=ui_emoji("❓"), description=ui('ui.5167f3ae0597')),
-                discord.SelectOption(label=ui('ui.ed21379a122c'), value="leave", emoji=ui_emoji("🚪"), description=ui('ui.7884c719520d')),
-            ]
+                ))
             if ambient_menu is not None:
                 options.insert(2, discord.SelectOption(label="環境音", value="ambient", emoji=ui_emoji("🎧"),
                     description="環境音・プリセット・ランダム再生"))
             if music_mix_join is not None:
                 options.insert(2, discord.SelectOption(
-                    label="音楽と読み上げを同時再生",
+                    label="同時再生" if tsukemono else "音楽と読み上げを同時再生",
                     value="music_mix_join",
                     emoji=ui_emoji("🎚️"),
-                    description="参加中のVCで音楽と読み上げを同時に再生",
+                    description=(
+                        "参加中のVCで音楽と環境音を同時に再生"
+                        if tsukemono else "参加中のVCで音楽と読み上げを同時に再生"
+                    ),
                 ))
             if status is not None:
                 options.insert(0, discord.SelectOption(
                     label="現在の状態", value="status", emoji=ui_emoji("📋"),
-                    description="接続先・再生モード・曲・読み上げ先を確認",
+                    description=(
+                        "接続先・再生状態・ダッキング状態を確認"
+                        if tsukemono else "接続先・再生モード・曲・読み上げ先を確認"
+                    ),
                 ))
             if letter_menu is not None:
                 options.insert(3, discord.SelectOption(
@@ -253,6 +274,12 @@ def create_command_menu_view(
                     label="自分用パネルを開く", value="personal_menu", emoji=ui_emoji("👤"),
                     description="保存したショートカットの並びで操作",
                 ))
+            if tsukemono and ducking_settings is not None:
+                options.insert(-2, discord.SelectOption(
+                    label="ダッキング設定", value="ducking_settings",
+                    emoji=ui_emoji("🎚️"),
+                    description="外部読み上げBotに合わせて音楽・環境音を下げる設定",
+                ))
             if show_settings:
                 options.insert(
                     -2 if show_personal_settings else -1,
@@ -294,7 +321,23 @@ def create_command_menu_view(
 
         @locale_context
         async def run_action(self, interaction: discord.Interaction, action: str):
-            if action == "language":
+            if tsukemono and (
+                action in TSUKEMONO_HIDDEN_MENU_BUTTONS
+                or (
+                    action.startswith("setting:")
+                    and action.removeprefix("setting:")
+                    in TSUKEMONO_HIDDEN_SETTING_VALUES
+                )
+            ):
+                await ui_send(
+                    interaction.response.send_message,
+                    "この機能はおひたしEditionでは使えません。",
+                    ephemeral=True,
+                )
+                return
+            if action == "ducking_settings" and ducking_settings is not None:
+                await ducking_settings(interaction)
+            elif action == "language":
                 if interaction.guild is not None and interaction.user.guild_permissions.administrator:
                     from src.language_views import open_server_language
                     await open_server_language(interaction)
@@ -375,9 +418,12 @@ def create_command_menu_view(
                 "music": (ui('ui.7d85f040ddbe'), ui_emoji("🎵"), discord.ButtonStyle.primary),
                 "leave": (ui('ui.ed21379a122c'), ui_emoji("🚪"), discord.ButtonStyle.secondary),
             }
-            order = button_layout["order"] if button_layout is not None else DEFAULT_BUTTON_ORDER
+            order = button_layout["order"] if button_layout is not None else default_button_order()
             hidden = button_layout["hidden"] if button_layout is not None else ()
-            visible = [action for action in order if action not in hidden and (action != "web" or show_web_settings)]
+            available = available_button_order()
+            visible = [action for action in order
+                       if action in available and action not in hidden
+                       and (action != "web" or show_web_settings)]
             for action, callback in (("radio_start", radio_start), ("radio_listen", radio_listen), ("radio_manage", radio_manage)):
                 if callback is not None and action not in visible and action not in hidden:
                     visible.append(action)
@@ -390,6 +436,7 @@ def create_command_menu_view(
                 or (action == "radio_listen" and radio_listen is None)
                 or (action == "radio_manage" and radio_manage is None)
                 or (action == "menu_customization" and menu_customization is None)
+                or (action == "ducking_settings" and ducking_settings is None)
             )]
             page_size = 15 if len(visible) > 20 else 20
             self.page_count = max(1, (len(visible) + page_size - 1) // page_size)

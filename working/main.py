@@ -1432,6 +1432,54 @@ if __name__ == "__main__":
         await interaction.edit_original_response(embed=embed, view=view)
         view.message = await interaction.original_response()
 
+    # Tsukemono: メニュー生成時点ではまだ manager/store が無いため、
+    # 後段で埋める holder 経由でダッキング設定・状態を渡す。
+    _tsukemono_ui = {}
+
+    async def ducking_settings_menu(interaction: discord.Interaction):
+        store = _tsukemono_ui.get("store")
+        manager = _tsukemono_ui.get("manager")
+        if interaction.guild is None or store is None or manager is None:
+            await interaction.response.send_message(
+                "ダッキング設定は現在利用できません。", ephemeral=True
+            )
+            return
+        if not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message(
+                "管理者権限が必要です。", ephemeral=True
+            )
+            return
+        from tsukemono.discord_adapter import (
+            ducking_settings_embed,
+            make_ducking_settings_view,
+        )
+
+        settings = store.load_settings(interaction.guild.id)
+        view = make_ducking_settings_view(
+            guild_id=interaction.guild.id,
+            settings=settings,
+            save_settings=store.save_settings,
+            on_settings_changed=lambda gid, s: manager.refresh_guild(gid),
+        )
+        await interaction.response.send_message(
+            embed=ducking_settings_embed(settings), view=view, ephemeral=True
+        )
+
+    def ducking_status_text(guild_id):
+        store = _tsukemono_ui.get("store")
+        manager = _tsukemono_ui.get("manager")
+        if store is None:
+            return None
+        settings = store.load_settings(guild_id)
+        if not getattr(settings, "enabled", False):
+            return "ダッキング：無効"
+        if not getattr(settings, "target_bot_ids", ()):
+            return "ダッキング：有効（対象Bot未設定）"
+        controller = manager.controller_for(guild_id) if manager else None
+        if controller is not None and getattr(controller, "active", False):
+            return "ダッキング：作動中（音量を下げています）"
+        return "ダッキング：有効（対象Bot設定済み）"
+
     menu_command, pinned_menu_command, register_persistent_operation_views = (
         menu_handlers.create_menu_handlers(
             client=client,
@@ -1475,6 +1523,8 @@ if __name__ == "__main__":
             congestion_observer=congestion_observer,
             congestion_admission=congestion_admission,
             application_id=config.discord_application_id,
+            ducking_settings=ducking_settings_menu if TSUKEMONO_MODE else None,
+            ducking_status=ducking_status_text if TSUKEMONO_MODE else None,
         )
     )
 
@@ -1510,11 +1560,7 @@ if __name__ == "__main__":
     # ---- Tsukemono Edition: external-TTS-bot ducking wiring ----
     tsukemono_manager = None
     if TSUKEMONO_MODE:
-        from tsukemono.discord_adapter import (
-            TsukemonoDuckingManager,
-            ducking_settings_embed,
-            make_ducking_settings_view,
-        )
+        from tsukemono.discord_adapter import TsukemonoDuckingManager
         from tsukemono.guard import assert_no_tts_loaded
         from tsukemono.store import TsukemonoStore
 
@@ -1562,6 +1608,8 @@ if __name__ == "__main__":
         voice_connection.configure_tsukemono_attach(
             tsukemono_manager.attach_voice_client
         )
+        _tsukemono_ui["store"] = tsukemono_store
+        _tsukemono_ui["manager"] = tsukemono_manager
         logger.info("Tsukemono Edition mode: TTS disabled, ducking manager ready")
 
         @tree.command(
@@ -1569,28 +1617,12 @@ if __name__ == "__main__":
             description="外部読み上げBot連携（ダッキング）の設定",
         )
         async def tsukemono_command(interaction: discord.Interaction):
-            if interaction.guild is None:
-                await interaction.response.send_message(
-                    "この設定はサーバー内で使用してください。", ephemeral=True
-                )
-                return
-            if not interaction.user.guild_permissions.administrator:
-                await interaction.response.send_message(
-                    "管理者権限が必要です。", ephemeral=True
-                )
-                return
-            settings = tsukemono_store.load_settings(interaction.guild.id)
-            view = make_ducking_settings_view(
-                guild_id=interaction.guild.id,
-                settings=settings,
-                save_settings=tsukemono_store.save_settings,
-                on_settings_changed=lambda gid, s: tsukemono_manager.refresh_guild(gid),
-            )
-            await interaction.response.send_message(
-                embed=ducking_settings_embed(settings), view=view, ephemeral=True
-            )
+            await ducking_settings_menu(interaction)
 
     async def on_guild_join(guild):
+        if TSUKEMONO_MODE:
+            # 常設読み上げメニューは Tsukemono では案内しない。
+            return
         view = pinned_menu_service.PinnedMenuOnboardingView(
             lambda interaction: setting_command(interaction, action="pinned_menu")
         )
