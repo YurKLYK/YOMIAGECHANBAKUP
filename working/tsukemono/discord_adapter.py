@@ -94,6 +94,25 @@ def parse_id_list(text: str) -> tuple[int, ...]:
     return tuple(seen)
 
 
+def select_target_bot_ids(users) -> tuple[tuple[int, ...], tuple[str, ...]]:
+    """Split UserSelect values into (bot IDs, skipped non-bot names).
+
+    Only bots can be ducking targets; humans picked by mistake are
+    reported back to the admin instead of being saved silently.
+    """
+    ids: list[int] = []
+    skipped: list[str] = []
+    for user in users or ():
+        if getattr(user, "bot", False):
+            if int(user.id) not in ids:
+                ids.append(int(user.id))
+        else:
+            skipped.append(str(getattr(user, "display_name", None)
+                               or getattr(user, "name", None)
+                               or user.id))
+    return tuple(ids), tuple(skipped)
+
+
 def _clamp01(value: float) -> float:
     return max(0.0, min(1.0, float(value)))
 
@@ -1325,11 +1344,14 @@ def ducking_settings_embed(settings: Any):
             ),
             inline=False,
         )
-    embed.add_field(name="対象Bot ID", value=ids(settings.target_bot_ids))
-    channels = ids(settings.text_channel_ids)
     embed.add_field(
-        name="対象チャンネル ID",
-        value=channels if settings.text_channel_ids else "全チャンネル",
+        name="対象Bot",
+        value=", ".join(f"<@{v}>" for v in settings.target_bot_ids)
+        if settings.target_bot_ids else "（未設定）")
+    embed.add_field(
+        name="対象チャンネル",
+        value=", ".join(f"<#{v}>" for v in settings.text_channel_ids)
+        if settings.text_channel_ids else "全チャンネル",
     )
     embed.add_field(
         name="推定速度 / 開始遅延",
@@ -1364,8 +1386,9 @@ def ducking_settings_embed(settings: Any):
         ),
     )
     embed.add_field(
-        name="人間 attack / hold / release",
+        name="人間 onset / attack / hold / release",
         value=(
+            f"{getattr(settings, 'human_onset_delay_seconds', 3.0):g} 秒続いたら / "
             f"{getattr(settings, 'human_attack_seconds', 0.1):g} 秒 / "
             f"{getattr(settings, 'human_hold_seconds', 0.6):g} 秒 / "
             f"{getattr(settings, 'human_release_seconds', 0.8):g} 秒"
@@ -1445,9 +1468,7 @@ def make_ducking_settings_view(
         async def _apply(self, interaction, **changes):
             new_settings = replace(self._view.settings, **changes)
             if await _persist(self._view, interaction, new_settings):
-                await interaction.response.edit_message(
-                    embed=ducking_settings_embed(new_settings), view=self._view
-                )
+                await self._view._rebuild(interaction, new_settings)
 
         async def on_error(self, interaction, error):  # noqa: D102
             logger.exception("tsukemono: settings modal error", exc_info=error)
@@ -1456,110 +1477,79 @@ def make_ducking_settings_view(
                     "入力を確認してください（数値の形式など）。", ephemeral=True
                 )
 
-    class TargetBotsModal(_BaseModal):
+    class IdsModal(_BaseModal):
+        """Fallback ID entry (selects above are the primary path)."""
+
         def __init__(self, view):
-            super().__init__(view, "対象Botの設定")
-            self.ids = discord.ui.TextInput(
+            super().__init__(view, "対象をIDで指定")
+            self.bots = discord.ui.TextInput(
                 label="対象BotのID（カンマ区切り、メンション可）",
-                default=", ".join(str(v) for v in view.settings.target_bot_ids),
-                required=True,
-                max_length=500,
-                style=discord.TextStyle.paragraph,
-            )
-            self.add_item(self.ids)
-
-        async def on_submit(self, interaction):
-            await self._apply(
-                interaction, target_bot_ids=parse_id_list(self.ids.value)
-            )
-
-    class ChannelsModal(_BaseModal):
-        def __init__(self, view):
-            super().__init__(view, "対象チャンネルの設定")
-            self.ids = discord.ui.TextInput(
+                default=", ".join(
+                    str(v) for v in view.settings.target_bot_ids),
+                required=False, max_length=500,
+                style=discord.TextStyle.paragraph)
+            self.channels = discord.ui.TextInput(
                 label="読み上げ対象チャンネルID（空欄=全チャンネル）",
-                default=", ".join(str(v) for v in view.settings.text_channel_ids),
-                required=False,
-                max_length=500,
-                style=discord.TextStyle.paragraph,
-            )
-            self.add_item(self.ids)
+                default=", ".join(
+                    str(v) for v in view.settings.text_channel_ids),
+                required=False, max_length=500,
+                style=discord.TextStyle.paragraph)
+            self.add_item(self.bots)
+            self.add_item(self.channels)
 
         async def on_submit(self, interaction):
             await self._apply(
-                interaction, text_channel_ids=parse_id_list(self.ids.value)
-            )
+                interaction,
+                target_bot_ids=parse_id_list(self.bots.value),
+                text_channel_ids=parse_id_list(self.channels.value))
 
-    class EstimationModal(_BaseModal):
+    class BotDetailModal(_BaseModal):
         def __init__(self, view):
-            super().__init__(view, "推定速度・開始遅延")
+            super().__init__(view, "Botダッキング詳細")
             s = view.settings
-            self.cps = _float_field("推定速度（文字/秒）", s.base_chars_per_second)
-            self.delay = _float_field("開始遅延（秒）", s.start_delay_seconds)
-            self.add_item(self.cps)
-            self.add_item(self.delay)
+            self.cps = _float_field("推定速度（文字/秒）",
+                                    s.base_chars_per_second)
+            self.delay = _float_field("開始遅延（秒）",
+                                      s.start_delay_seconds)
+            self.music = _float_field("音楽を何%まで下げるか",
+                                      s.music_duck_ratio * 100)
+            self.ambient = _float_field("環境音を何%まで下げるか",
+                                        s.ambient_duck_ratio * 100)
+            self.attack = _float_field("attack（下げる速さ・秒）",
+                                       s.attack_seconds)
+            for item in (self.cps, self.delay, self.music,
+                         self.ambient, self.attack):
+                self.add_item(item)
 
         async def on_submit(self, interaction):
             await self._apply(
                 interaction,
                 base_chars_per_second=float(self.cps.value),
                 start_delay_seconds=float(self.delay.value),
-            )
-
-    class DuckAmountModal(_BaseModal):
-        def __init__(self, view):
-            super().__init__(view, "ダッキング量")
-            s = view.settings
-            self.music = _float_field(
-                "音楽を何%まで下げるか", s.music_duck_ratio * 100
-            )
-            self.ambient = _float_field(
-                "環境音を何%まで下げるか", s.ambient_duck_ratio * 100
-            )
-            self.add_item(self.music)
-            self.add_item(self.ambient)
-
-        async def on_submit(self, interaction):
-            await self._apply(
-                interaction,
                 music_duck_ratio=float(self.music.value) / 100.0,
                 ambient_duck_ratio=float(self.ambient.value) / 100.0,
-            )
-
-    class RampModal(_BaseModal):
-        def __init__(self, view):
-            super().__init__(view, "attack / release")
-            s = view.settings
-            self.attack = _float_field("attack（下げる速さ・秒）", s.attack_seconds)
-            self.release = _float_field(
-                "release（戻す速さ・秒）", s.release_seconds
-            )
-            self.add_item(self.attack)
-            self.add_item(self.release)
-
-        async def on_submit(self, interaction):
-            await self._apply(
-                interaction,
-                attack_seconds=float(self.attack.value),
-                release_seconds=float(self.release.value),
-            )
+                attack_seconds=float(self.attack.value))
 
     class SilenceModal(_BaseModal):
         def __init__(self, view):
-            super().__init__(view, "無音判定・余裕時間")
+            super().__init__(view, "無音判定・余裕・release")
             s = view.settings
             self.silence = _float_field(
                 "無音判定（秒）", s.silence_threshold_seconds
             )
             self.margin = _float_field("余裕時間（秒）", s.end_margin_seconds)
+            self.release = _float_field("release（戻す速さ・秒）",
+                                        s.release_seconds)
             self.add_item(self.silence)
             self.add_item(self.margin)
+            self.add_item(self.release)
 
         async def on_submit(self, interaction):
             await self._apply(
                 interaction,
                 silence_threshold_seconds=float(self.silence.value),
                 end_margin_seconds=float(self.margin.value),
+                release_seconds=float(self.release.value),
             )
 
     class HumanModal(_BaseModal):
@@ -1572,6 +1562,24 @@ def make_ducking_settings_view(
             self.ambient = _float_field(
                 "環境音を何%まで下げるか",
                 getattr(s, "human_ambient_duck_ratio", 0.3) * 100)
+            self.onset = _float_field(
+                "発話が何秒続いたら下げるか（短い相槌では下げない）",
+                getattr(s, "human_onset_delay_seconds", 3.0))
+            for item in (self.ratio, self.ambient, self.onset):
+                self.add_item(item)
+
+        async def on_submit(self, interaction):
+            await self._apply(
+                interaction,
+                human_duck_ratio=float(self.ratio.value) / 100.0,
+                human_ambient_duck_ratio=float(self.ambient.value) / 100.0,
+                human_onset_delay_seconds=float(self.onset.value),
+            )
+
+    class HumanTimingModal(_BaseModal):
+        def __init__(self, view):
+            super().__init__(view, "人間の発話ダッキングのタイミング")
+            s = view.settings
             self.attack = _float_field(
                 "attack（下げる速さ・秒）",
                 getattr(s, "human_attack_seconds", 0.1))
@@ -1581,15 +1589,12 @@ def make_ducking_settings_view(
             self.release = _float_field(
                 "release（戻す速さ・秒）",
                 getattr(s, "human_release_seconds", 0.8))
-            for item in (self.ratio, self.ambient, self.attack,
-                         self.hold, self.release):
+            for item in (self.attack, self.hold, self.release):
                 self.add_item(item)
 
         async def on_submit(self, interaction):
             await self._apply(
                 interaction,
-                human_duck_ratio=float(self.ratio.value) / 100.0,
-                human_ambient_duck_ratio=float(self.ambient.value) / 100.0,
                 human_attack_seconds=float(self.attack.value),
                 human_hold_seconds=float(self.hold.value),
                 human_release_seconds=float(self.release.value),
@@ -1621,19 +1626,57 @@ def make_ducking_settings_view(
             )
             select.callback = self._on_mode_select
             self.add_item(select)
+            bot_select = discord.ui.UserSelect(
+                placeholder="対象の読み上げBotを選ぶ（複数可・空=未設定）",
+                min_values=0, max_values=10, row=1,
+                default_values=[discord.Object(id=v) for v in
+                                settings.target_bot_ids[:10]])
+            bot_select.callback = self._on_bot_select
+            self.add_item(bot_select)
+            channel_select = discord.ui.ChannelSelect(
+                placeholder="読み上げ対象チャンネルを選ぶ（複数可・空=全チャンネル）",
+                channel_types=[discord.ChannelType.text],
+                min_values=0, max_values=10, row=2,
+                default_values=[discord.Object(id=v) for v in
+                                settings.text_channel_ids[:10]])
+            channel_select.callback = self._on_channel_select
+            self.add_item(channel_select)
+
+        async def _rebuild(self, interaction, new_settings):
+            fresh = make_ducking_settings_view(
+                guild_id=guild_id, settings=new_settings,
+                save_settings=save_settings,
+                on_settings_changed=on_settings_changed, timeout=timeout)
+            await interaction.response.edit_message(
+                embed=ducking_settings_embed(new_settings), view=fresh)
+
+        async def _on_bot_select(self, interaction):
+            # values are resolved from the interaction payload; the
+            # select item itself is the last UserSelect in the view.
+            select = next(item for item in self.children
+                          if isinstance(item, discord.ui.UserSelect))
+            ids, skipped = select_target_bot_ids(select.values)
+            new_settings = replace(self.settings, target_bot_ids=ids)
+            if await _persist(self, interaction, new_settings):
+                await self._rebuild(interaction, new_settings)
+                if skipped:
+                    await interaction.followup.send(
+                        "Botではないため対象から外しました: "
+                        + "、".join(skipped), ephemeral=True)
+
+        async def _on_channel_select(self, interaction):
+            select = next(item for item in self.children
+                          if isinstance(item, discord.ui.ChannelSelect))
+            ids = tuple(dict.fromkeys(int(c.id) for c in select.values))
+            new_settings = replace(self.settings, text_channel_ids=ids)
+            if await _persist(self, interaction, new_settings):
+                await self._rebuild(interaction, new_settings)
 
         async def _on_mode_select(self, interaction):
             value = interaction.data["values"][0]
             new_settings = replace(self.settings, mode=value)
             if await _persist(self, interaction, new_settings):
-                # Rebuild so the select default reflects the new mode.
-                fresh = make_ducking_settings_view(
-                    guild_id=guild_id, settings=new_settings,
-                    save_settings=save_settings,
-                    on_settings_changed=on_settings_changed,
-                    timeout=timeout)
-                await interaction.response.edit_message(
-                    embed=ducking_settings_embed(new_settings), view=fresh)
+                await self._rebuild(interaction, new_settings)
         async def interaction_check(self, interaction) -> bool:
             if is_admin_interaction(interaction):
                 return True
@@ -1647,53 +1690,43 @@ def make_ducking_settings_view(
                 self.settings, **{field_name: not getattr(self.settings, field_name)}
             )
             if await _persist(self, interaction, new_settings):
-                await interaction.response.edit_message(
-                    embed=ducking_settings_embed(new_settings), view=self
-                )
+                await self._rebuild(interaction, new_settings)
 
-        @discord.ui.button(label="有効/無効", style=discord.ButtonStyle.primary, row=1)
+        @discord.ui.button(label="有効/無効", style=discord.ButtonStyle.primary, row=3)
         async def toggle_enabled(self, interaction, button):
             await self._toggle(interaction, "enabled")
 
-        @discord.ui.button(label="自動補正 ON/OFF", style=discord.ButtonStyle.primary, row=1)
+        @discord.ui.button(label="自動補正 ON/OFF", style=discord.ButtonStyle.primary, row=3)
         async def toggle_auto(self, interaction, button):
             await self._toggle(interaction, "auto_correction")
 
-        @discord.ui.button(label="人間→音楽/ラジオ", style=discord.ButtonStyle.secondary, row=1)
+        @discord.ui.button(label="人間→音楽/ラジオ", style=discord.ButtonStyle.secondary, row=3)
         async def toggle_human_music(self, interaction, button):
             await self._toggle(interaction, "human_apply_music")
 
-        @discord.ui.button(label="人間→環境音", style=discord.ButtonStyle.secondary, row=1)
+        @discord.ui.button(label="人間→環境音", style=discord.ButtonStyle.secondary, row=3)
         async def toggle_human_ambient(self, interaction, button):
             await self._toggle(interaction, "human_apply_ambient")
 
-        @discord.ui.button(label="対象Bot", style=discord.ButtonStyle.secondary, row=2)
-        async def edit_targets(self, interaction, button):
-            await interaction.response.send_modal(TargetBotsModal(self))
+        @discord.ui.button(label="Botダッキング詳細", style=discord.ButtonStyle.secondary, row=4)
+        async def edit_bot_detail(self, interaction, button):
+            await interaction.response.send_modal(BotDetailModal(self))
 
-        @discord.ui.button(label="対象チャンネル", style=discord.ButtonStyle.secondary, row=2)
-        async def edit_channels(self, interaction, button):
-            await interaction.response.send_modal(ChannelsModal(self))
+        @discord.ui.button(label="IDで指定", style=discord.ButtonStyle.secondary, row=3)
+        async def edit_ids(self, interaction, button):
+            await interaction.response.send_modal(IdsModal(self))
 
-        @discord.ui.button(label="速度・遅延", style=discord.ButtonStyle.secondary, row=3)
-        async def edit_estimation(self, interaction, button):
-            await interaction.response.send_modal(EstimationModal(self))
-
-        @discord.ui.button(label="ダッキング量", style=discord.ButtonStyle.secondary, row=3)
-        async def edit_amount(self, interaction, button):
-            await interaction.response.send_modal(DuckAmountModal(self))
-
-        @discord.ui.button(label="attack/release", style=discord.ButtonStyle.secondary, row=4)
-        async def edit_ramp(self, interaction, button):
-            await interaction.response.send_modal(RampModal(self))
-
-        @discord.ui.button(label="無音判定・余裕", style=discord.ButtonStyle.secondary, row=4)
+        @discord.ui.button(label="無音判定・余裕・release", style=discord.ButtonStyle.secondary, row=4)
         async def edit_silence(self, interaction, button):
             await interaction.response.send_modal(SilenceModal(self))
 
         @discord.ui.button(label="人間発話の詳細", style=discord.ButtonStyle.secondary, row=4)
         async def edit_human(self, interaction, button):
             await interaction.response.send_modal(HumanModal(self))
+
+        @discord.ui.button(label="人間発話タイミング", style=discord.ButtonStyle.secondary, row=4)
+        async def edit_human_timing(self, interaction, button):
+            await interaction.response.send_modal(HumanTimingModal(self))
 
         @discord.ui.button(label="数値をリセット", style=discord.ButtonStyle.danger, row=4)
         async def reset(self, interaction, button):
@@ -1706,8 +1739,6 @@ def make_ducking_settings_view(
                 text_channel_ids=self.settings.text_channel_ids,
             )
             if await _persist(self, interaction, new_settings):
-                await interaction.response.edit_message(
-                    embed=ducking_settings_embed(new_settings), view=self
-                )
+                await self._rebuild(interaction, new_settings)
 
     return DuckingSettingsView()

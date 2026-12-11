@@ -11,6 +11,7 @@ from tsukemono.discord_adapter import (
     TsukemonoDuckingManager,
     ducking_settings_embed,
     make_ducking_settings_view,
+    select_target_bot_ids,
 )
 from tsukemono.settings import DuckingSettings
 
@@ -18,6 +19,7 @@ from tsukemono.settings import DuckingSettings
 def make(mode="both", **kw):
     events = []
     kw.setdefault("target_bot_ids", (999,))
+    kw.setdefault("human_onset_delay_seconds", 0.0)
     settings = DuckingSettings(mode=mode, **kw)
     ctl = GuildDuckingController(
         settings, lambda m, a, act: events.append((m, a, act)))
@@ -34,8 +36,9 @@ def test_existing_settings_migrate_to_bot_mode_human_off():
     assert s.bot_ducking and not s.human_ducking
     assert s.configured
     assert (s.human_duck_ratio, s.human_attack_seconds,
-            s.human_hold_seconds, s.human_release_seconds) == \
-        (0.30, 0.1, 0.6, 0.8)
+            s.human_hold_seconds, s.human_release_seconds,
+            s.human_onset_delay_seconds) == \
+        (0.30, 0.1, 0.6, 0.8, 3.0)
     assert DuckingSettings.from_dict(s.to_dict()) == s
 
 
@@ -185,7 +188,8 @@ def _fake_vc(members):
 
 
 def test_adapter_learns_human_ssrc_and_routes_packets():
-    settings = DuckingSettings(mode="both", target_bot_ids=(999,))
+    settings = DuckingSettings(mode="both", target_bot_ids=(999,),
+                               human_onset_delay_seconds=0.0)
     mgr, _ = _manager(settings)
     members = [NS(id=555, bot=True), NS(id=999, bot=True),
                NS(id=42, bot=False), NS(id=888, bot=True)]
@@ -257,6 +261,7 @@ def test_settings_ui_constructs_with_mode_and_privacy_notice():
     assert "おひたしEdition" in text
     assert "両方" in text
     assert "録音・文字起こし" in text
+    assert "3 秒続いたら" in text
     assert "ui." not in text  # no raw translation keys
     view = make_ducking_settings_view(
         guild_id=1, settings=settings, save_settings=lambda g, s: None)
@@ -264,3 +269,131 @@ def test_settings_ui_constructs_with_mode_and_privacy_notice():
               for item in view.children]
     assert any("ダッキング対象" in (label or "") for label in labels)
     assert any(label == "人間発話の詳細" for label in labels)
+
+
+# -- onset delay (speech must continue 3s before ducking) -------------------
+
+def _speak(ctl, user, start, end, step=0.4):
+    t = start
+    while t <= end:
+        ctl.handle_human_packet(user, now=t)
+        t += step
+
+
+def test_short_utterance_does_not_duck():
+    ctl, events = make(mode="human", target_bot_ids=(),
+                       human_onset_delay_seconds=3.0)
+    _speak(ctl, 1, 0.0, 2.0)  # 2s of speech, then stops
+    assert not ctl.active
+    assert ctl.human_waiting(now=2.0)
+    ctl.tick(now=2.7)  # hold expired
+    assert not ctl.active
+    assert not ctl.human_waiting(now=2.7)
+    assert all(not e[2] for e in events)
+
+
+def test_sustained_speech_ducks_after_onset():
+    ctl, events = make(mode="human", target_bot_ids=(),
+                       human_onset_delay_seconds=3.0)
+    _speak(ctl, 1, 0.0, 2.8)
+    assert not ctl.active
+    assert ctl.next_deadline(now=2.8) == 3.0  # onset deadline
+    ctl.handle_human_packet(1, now=3.0)
+    assert ctl.active and ctl.reason == "human"
+    assert events[-1] == (0.30, 0.30, True)
+    # Once engaged, hold/release behave as before.
+    ctl.tick(now=3.5)
+    assert ctl.active
+    ctl.tick(now=3.61)
+    assert not ctl.active
+    # Onset must be earned again for the next conversation.
+    _speak(ctl, 1, 10.0, 11.0)
+    assert not ctl.active
+
+
+def test_stop_before_onset_resets_timer():
+    ctl, _ = make(mode="human", target_bot_ids=(),
+                  human_onset_delay_seconds=3.0)
+    _speak(ctl, 1, 0.0, 2.0)
+    ctl.tick(now=2.7)  # stopped before onset
+    _speak(ctl, 1, 5.0, 7.5, step=0.5)  # new run: only 2.5s so far
+    assert not ctl.active
+    ctl.handle_human_packet(1, now=8.0)
+    assert ctl.active
+
+
+def test_aggregate_continuity_across_speakers():
+    ctl, _ = make(mode="human", target_bot_ids=(),
+                  human_onset_delay_seconds=3.0)
+    _speak(ctl, 1, 0.0, 1.6)
+    # User 1 stops, user 2 starts within hold: same conversation.
+    _speak(ctl, 2, 2.0, 2.8)
+    assert not ctl.active
+    ctl.handle_human_packet(2, now=3.2)
+    assert ctl.active
+
+
+def test_gap_beyond_hold_breaks_continuity():
+    ctl, _ = make(mode="human", target_bot_ids=(),
+                  human_onset_delay_seconds=3.0)
+    _speak(ctl, 1, 0.0, 2.0)
+    # Next packet after >hold gap, without a tick in between.
+    ctl.handle_human_packet(1, now=3.0)
+    assert not ctl.active
+    _speak(ctl, 1, 3.4, 5.8)
+    assert not ctl.active
+    ctl.handle_human_packet(1, now=6.0)
+    assert ctl.active
+
+
+def test_both_mode_bot_immediate_human_delayed():
+    ctl, events = make(mode="both", human_onset_delay_seconds=3.0)
+    ctl.handle_packet(now=0.0)  # bot ducks immediately
+    assert ctl.active and ctl.reason == "bot"
+    ctl.handle_human_packet(7, now=0.4)
+    assert ctl.reason == "bot"  # human not yet engaged
+    ctl2, _ = make(mode="both", human_onset_delay_seconds=3.0)
+    _speak(ctl2, 7, 0.0, 2.0)
+    assert not ctl2.active
+    ctl2.handle_packet(now=2.0)
+    assert ctl2.active and ctl2.reason == "bot"
+
+
+def test_select_target_bot_ids_skips_humans():
+    users = [NS(id=999, bot=True, name="tts"),
+             NS(id=42, bot=False, name="human", display_name="ゆう"),
+             NS(id=888, bot=True, name="other"),
+             NS(id=999, bot=True, name="tts")]
+    ids, skipped = select_target_bot_ids(users)
+    assert ids == (999, 888)
+    assert skipped == ("ゆう",)
+    assert select_target_bot_ids([]) == ((), ())
+
+
+def test_settings_view_has_bot_and_channel_selects():
+    import discord
+    settings = DuckingSettings(mode="both", target_bot_ids=(999,),
+                               text_channel_ids=(123, 456))
+    view = make_ducking_settings_view(
+        guild_id=1, settings=settings, save_settings=lambda g, s: None)
+    user_selects = [i for i in view.children
+                    if isinstance(i, discord.ui.UserSelect)]
+    channel_selects = [i for i in view.children
+                       if isinstance(i, discord.ui.ChannelSelect)]
+    assert len(user_selects) == 1 and len(channel_selects) == 1
+    assert user_selects[0].min_values == 0  # clearable
+    assert user_selects[0].max_values > 1
+    assert channel_selects[0].min_values == 0  # empty = all channels
+    assert channel_selects[0].channel_types == [discord.ChannelType.text]
+    assert [d.id for d in user_selects[0].default_values] == [999]
+    assert [d.id for d in channel_selects[0].default_values] == [123, 456]
+    rows = {}
+    for item in view.children:
+        rows.setdefault(item.row, []).append(item)
+    assert max(rows) <= 4
+    assert all(len(items) <= 5 for items in rows.values())
+    labels = [getattr(i, "label", None) for i in view.children]
+    assert "IDで指定" in labels  # fallback kept
+    embed = ducking_settings_embed(settings)
+    text = " ".join(f"{f.name} {f.value}" for f in embed.fields)
+    assert "<@999>" in text and "<#123>" in text

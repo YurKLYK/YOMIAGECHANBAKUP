@@ -57,6 +57,11 @@ class GuildDuckingController:
         # Human speech state: user_id -> last packet time. Bounded by
         # VC membership; entries expire via hold timeout / leave.
         self._human_last_packet: dict[int, float] = {}
+        # Aggregate continuous-conversation onset tracking: when the
+        # current run of human speech (any human, gaps < hold) began,
+        # and whether it has lasted long enough to engage ducking.
+        self._human_speech_since: float | None = None
+        self._human_engaged = False
         # Last emitted desired state, for change detection and for the
         # adapter/status display (reason + ramp parameters).
         self._emitted: tuple | None = None
@@ -78,6 +83,14 @@ class GuildDuckingController:
     @property
     def human_speaking(self) -> int:
         return len(self._human_last_packet)
+
+    def human_waiting(self, now: float | None = None) -> bool:
+        """Humans are speaking but onset delay has not elapsed yet."""
+        if not self.settings.human_ducking:
+            return False
+        now = time.monotonic() if now is None else now
+        self._refresh_human(now)
+        return self._human_speech_since is not None and not self._human_engaged
 
     # -- inputs ---------------------------------------------------------
     def handle_message(self, text: str, now: float | None = None) -> bool:
@@ -131,6 +144,15 @@ class GuildDuckingController:
         if self._closed or not self.settings.human_ducking:
             return
         now = time.monotonic() if now is None else now
+        # A gap of at least the hold window since the last packet from
+        # anyone means the previous conversation ended: restart onset.
+        if self._human_last_packet and now - max(
+                self._human_last_packet.values()) \
+                >= self.settings.human_hold_seconds:
+            self._human_speech_since = None
+            self._human_engaged = False
+        if self._human_speech_since is None:
+            self._human_speech_since = now
         self._human_last_packet[int(user_id)] = now
         self._update(now)
 
@@ -140,6 +162,9 @@ class GuildDuckingController:
         if int(user_id) in self._human_last_packet:
             del self._human_last_packet[int(user_id)]
             now = time.monotonic() if now is None else now
+            if not self._human_last_packet:
+                self._human_speech_since = None
+                self._human_engaged = False
             self._update(now)
 
     def handle_external_bot_left(self, now: float | None = None) -> None:
@@ -155,6 +180,8 @@ class GuildDuckingController:
         """VC disconnect / shutdown: release everything (spec 7)."""
         now = time.monotonic() if now is None else now
         self._human_last_packet.clear()
+        self._human_speech_since = None
+        self._human_engaged = False
         self.handle_external_bot_left(now)
         # _update may keep ducking for humans; close always releases.
         self._queue.clear()
@@ -181,6 +208,11 @@ class GuildDuckingController:
             candidates.append(
                 max(self._human_last_packet.values())
                 + self.settings.human_hold_seconds)
+            if self._human_speech_since is not None \
+                    and not self._human_engaged:
+                candidates.append(
+                    self._human_speech_since
+                    + self.settings.human_onset_delay_seconds)
         if self._active and self._active_since is not None:
             candidates.append(self._active_since + self.settings.max_duck_seconds)
         future = [c for c in candidates if c > now]
@@ -283,11 +315,35 @@ class GuildDuckingController:
                 break
         return False
 
-    def _human_should_duck(self, now: float) -> bool:
+    def _refresh_human(self, now: float) -> bool:
+        """Update aggregate onset state; return aggregate speaking.
+
+        Continuity is aggregate across humans: one person stopping
+        while another speaks (gap shorter than hold) keeps the same
+        conversation run. Once engaged, ducking stays until aggregate
+        speech stops (hold expiry), then onset must be earned again.
+        """
         if not self.settings.human_ducking:
+            self._human_speech_since = None
+            self._human_engaged = False
             return False
         hold = self.settings.human_hold_seconds
-        return any(now - t < hold for t in self._human_last_packet.values())
+        speaking = any(
+            now - t < hold for t in self._human_last_packet.values())
+        if not speaking:
+            self._human_speech_since = None
+            self._human_engaged = False
+            return False
+        if self._human_speech_since is None:
+            # Defensive: packets normally set this in handle_human_packet.
+            self._human_speech_since = min(self._human_last_packet.values())
+        if now - self._human_speech_since \
+                >= self.settings.human_onset_delay_seconds:
+            self._human_engaged = True
+        return True
+
+    def _human_should_duck(self, now: float) -> bool:
+        return self._refresh_human(now) and self._human_engaged
 
     def _desired(self, now: float):
         """(active, music_ratio, ambient_ratio, attack, release, reason).

@@ -37,6 +37,9 @@ class DuckingSettings:
     human_duck_ratio: float = 0.30
     human_ambient_duck_ratio: float = 0.30
     human_attack_seconds: float = 0.1
+    # Speech must continue this long before human ducking engages,
+    # so short utterances / backchannels do not duck (ゆう, 2026-12-11).
+    human_onset_delay_seconds: float = 3.0
     human_hold_seconds: float = 0.6
     human_release_seconds: float = 0.8
     # Per-source application. Radio shares the music background
@@ -64,6 +67,8 @@ class DuckingSettings:
         self.human_ambient_duck_ratio = _clamp(
             self.human_ambient_duck_ratio, 0.0, 1.0)
         self.human_attack_seconds = _clamp(self.human_attack_seconds, 0.01, 5.0)
+        self.human_onset_delay_seconds = _clamp(
+            self.human_onset_delay_seconds, 0.0, 30.0)
         self.human_hold_seconds = _clamp(self.human_hold_seconds, 0.05, 5.0)
         self.human_release_seconds = _clamp(self.human_release_seconds, 0.01, 10.0)
         self.max_queue_size = max(1, min(500, int(self.max_queue_size)))

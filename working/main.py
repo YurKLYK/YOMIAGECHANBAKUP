@@ -1485,6 +1485,11 @@ if __name__ == "__main__":
                       "both": "Bot＋人間発話中"}.get(
                           getattr(controller, "reason", None), "発話中")
             return f"自動音量調整：作動中（{reason}・音量を下げています）"
+        waiting = getattr(controller, "human_waiting", None)
+        if controller is not None and callable(waiting) and waiting():
+            onset = getattr(settings, "human_onset_delay_seconds", 3.0)
+            return (f"自動音量調整：発話検知中"
+                    f"（{onset:g}秒続いたら下げます）")
         return f"自動音量調整：有効（{mode_label}）"
 
     menu_command, pinned_menu_command, register_persistent_operation_views = (
