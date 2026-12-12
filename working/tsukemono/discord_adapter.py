@@ -1415,6 +1415,8 @@ def make_ducking_settings_view(
     save_settings: Callable[[int, Any], Any],
     on_settings_changed: Callable[[int, Any], Any] | None = None,
     timeout: float = 300.0,
+    on_rebuild: Callable[[Any, Any], Any] | None = None,
+    nav_items: Any = (),
 ):
     """Build the /setting sub-view for Tsukemono ducking (needs discord.py).
 
@@ -1422,7 +1424,10 @@ def make_ducking_settings_view(
     ``on_settings_changed`` typically calls
     ``manager.refresh_guild(guild_id)``. Reset restores numeric
     defaults but keeps target bot / channel IDs so the feature does
-    not silently unconfigure itself.
+    not silently unconfigure itself. ``on_rebuild(interaction,
+    new_settings)`` lets the unified settings screen re-render this
+    section inside its own chrome; ``nav_items`` are extra buttons
+    placed on the toggle row (row 3, at most one fits).
     """
     import discord
 
@@ -1641,8 +1646,22 @@ def make_ducking_settings_view(
                                 settings.text_channel_ids[:10]])
             channel_select.callback = self._on_channel_select
             self.add_item(channel_select)
+            _apply_music = getattr(settings, "human_apply_music", True)
+            _apply_ambient = getattr(settings, "human_apply_ambient", True)
+            _apply_label = {
+                (True, True): "両方", (True, False): "音楽・ラジオのみ",
+                (False, True): "環境音のみ", (False, False): "なし",
+            }[(bool(_apply_music), bool(_apply_ambient))]
+            self.cycle_human_apply.label = f"人間適用先: {_apply_label}"
+            for item in nav_items:
+                self.add_item(item)
 
         async def _rebuild(self, interaction, new_settings):
+            if on_rebuild is not None:
+                result = on_rebuild(interaction, new_settings)
+                if inspect.isawaitable(result):
+                    await result
+                return
             fresh = make_ducking_settings_view(
                 guild_id=guild_id, settings=new_settings,
                 save_settings=save_settings,
@@ -1700,13 +1719,23 @@ def make_ducking_settings_view(
         async def toggle_auto(self, interaction, button):
             await self._toggle(interaction, "auto_correction")
 
-        @discord.ui.button(label="人間→音楽/ラジオ", style=discord.ButtonStyle.secondary, row=3)
-        async def toggle_human_music(self, interaction, button):
-            await self._toggle(interaction, "human_apply_music")
-
-        @discord.ui.button(label="人間→環境音", style=discord.ButtonStyle.secondary, row=3)
-        async def toggle_human_ambient(self, interaction, button):
-            await self._toggle(interaction, "human_apply_ambient")
+        @discord.ui.button(label="人間適用先", style=discord.ButtonStyle.secondary, row=3)
+        async def cycle_human_apply(self, interaction, button):
+            # 両方 -> 音楽・ラジオのみ -> 環境音のみ -> なし -> 両方。
+            # 統合設定画面のナビゲーション行を確保するため1ボタンに集約。
+            music = getattr(self.settings, "human_apply_music", True)
+            ambient = getattr(self.settings, "human_apply_ambient", True)
+            order = [(True, True), (True, False), (False, True),
+                     (False, False)]
+            index = order.index((bool(music), bool(ambient)))
+            new_music, new_ambient = order[(index + 1) % len(order)]
+            new_settings = replace(
+                self.settings,
+                human_apply_music=new_music,
+                human_apply_ambient=new_ambient,
+            )
+            if await _persist(self, interaction, new_settings):
+                await self._rebuild(interaction, new_settings)
 
         @discord.ui.button(label="Botダッキング詳細", style=discord.ButtonStyle.secondary, row=4)
         async def edit_bot_detail(self, interaction, button):

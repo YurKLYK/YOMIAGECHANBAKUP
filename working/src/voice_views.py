@@ -254,7 +254,7 @@ def create_command_menu_view(
                         label=ui('ui.0aaeb3336848'), value="say", emoji=ui_emoji("💬"), description=ui('ui.165995f3e710')
                     ),
                 )
-            if show_personal_settings:
+            if show_personal_settings and not tsukemono:
                 options.insert(
                     -2,
                     discord.SelectOption(
@@ -275,12 +275,13 @@ def create_command_menu_view(
                     description="保存したショートカットの並びで操作",
                 ))
             if tsukemono and ducking_settings is not None:
+                # 統合設定画面（自動音量調整・サーバー設定・個人設定）。
                 options.insert(-2, discord.SelectOption(
-                    label="ダッキング設定", value="ducking_settings",
-                    emoji=ui_emoji("🎚️"),
-                    description="外部読み上げBotに合わせて音楽・環境音を下げる設定",
+                    label="設定", value="ducking_settings",
+                    emoji=ui_emoji("⚙️"),
+                    description="自動音量調整・サーバー設定・個人設定をまとめて変更",
                 ))
-            if show_settings:
+            if show_settings and not tsukemono:
                 options.insert(
                     -2 if show_personal_settings else -1,
                     discord.SelectOption(
@@ -322,7 +323,10 @@ def create_command_menu_view(
         @locale_context
         async def run_action(self, interaction: discord.Interaction, action: str):
             if tsukemono and (
+                # settings / personal_settings は統合設定画面へ寄せるため
+                # ここでは弾かない（下の分岐で処理する）。
                 action in TSUKEMONO_HIDDEN_MENU_BUTTONS
+                - {"settings", "personal_settings"}
                 or (
                     action.startswith("setting:")
                     and action.removeprefix("setting:")
@@ -336,6 +340,12 @@ def create_command_menu_view(
                 )
                 return
             if action == "ducking_settings" and ducking_settings is not None:
+                await ducking_settings(interaction)
+            elif (
+                tsukemono and ducking_settings is not None
+                and action in ("settings", "personal_settings")
+            ):
+                # 統合前の古い部品からの操作も統合設定画面へ寄せる。
                 await ducking_settings(interaction)
             elif action == "language":
                 if interaction.guild is not None and interaction.user.guild_permissions.administrator:

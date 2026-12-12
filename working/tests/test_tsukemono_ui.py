@@ -97,18 +97,23 @@ def test_command_menu_tsukemono(monkeypatch):
     assert BUTTON_LABELS["say"] not in labels
     assert BUTTON_LABELS["web"] not in labels
     assert BUTTON_LABELS["vote"] not in labels
-    assert "ダッキング設定" in labels
+    assert "設定" in labels
     values = _select_values(view)
     assert "join" not in values and "say" not in values and "vote" not in values
+    # 統合設定画面の入口だけを出し、個別の入口は出さない。
     assert "ducking_settings" in values
+    assert "settings" not in values
+    assert "personal_settings" not in values
 
 
 def test_command_menu_normal_unchanged(monkeypatch):
     view = _menu_view(monkeypatch, False)
     labels = _button_labels(view)
     assert BUTTON_LABELS["join"] in labels
-    assert "ダッキング設定" not in labels
+    assert "設定" not in labels
     assert "join" in _select_values(view)
+    assert "settings" in _select_values(view)
+    assert "personal_settings" in _select_values(view)
 
 
 def test_stale_hidden_action_rejected(monkeypatch):

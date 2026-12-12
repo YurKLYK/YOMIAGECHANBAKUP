@@ -56,7 +56,8 @@ MENU_BUTTONS.update({
     "radio_manage": ("自分の局を管理", "🎶"),
     "vote": ("投票特典", "✅"),
     # Tsukemono Edition 専用。通常モードでは候補にも出さない。
-    "ducking_settings": ("ダッキング設定", "🎚️"),
+    # 統合設定画面（自動音量調整・サーバー設定・個人設定）の入口。
+    "ducking_settings": ("設定", "⚙️"),
 })
 BUTTON_LABELS = {key: item[0] for key, item in MENU_BUTTONS.items()}
 BUTTON_EMOJIS = {key: item[1] for key, item in MENU_BUTTONS.items()}
@@ -68,7 +69,11 @@ DEFAULT_BUTTON_ORDER = ("join", "music", "ambient", "music_mix_join", "radio_lis
 TSUKEMONO_DEFAULT_BUTTON_ORDER = ("music", "ambient", "music_mix_join", "radio_listen", "radio_start", "leave", "ducking_settings", "menu_customization")
 
 # Tsukemono Edition では読み上げ前提の項目を出さない（候補からも除く）。
-TSUKEMONO_HIDDEN_MENU_BUTTONS = frozenset({"join", "say", "web", "vote"})
+# サーバー設定・個人設定は統合設定画面（ducking_settings キー）に集約する
+# ため、個別の入口ボタンも候補から除く。
+TSUKEMONO_HIDDEN_MENU_BUTTONS = frozenset({
+    "join", "say", "web", "vote", "settings", "personal_settings",
+})
 TSUKEMONO_HIDDEN_SETTING_VALUES = frozenset({
     "tts_engine", "voice", "speech_volume", "read_channel", "overlap",
     "voice_message", "message_sources", "emoji_names",

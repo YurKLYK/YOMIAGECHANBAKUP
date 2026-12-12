@@ -85,6 +85,7 @@ from src import (
     music_views,
     message_events,
     menu_handlers,
+    ohitashi_settings_views,
     personal_settings_views,
     plan_access,
     pinned_menu_service,
@@ -1355,11 +1356,94 @@ if __name__ == "__main__":
     )
     request_audio_upload = audio_uploads.request
 
+    # Tsukemono: メニュー生成時点ではまだ manager/store が無いため、
+    # 後段で埋める holder 経由でダッキング設定・状態を渡す。
+    _tsukemono_ui = {}
+
+    async def unified_settings_menu(interaction: discord.Interaction,
+                                    section: str = "home"):
+        """おひたしEdition 統合設定画面（自動音量調整・サーバー・個人）。"""
+        store = _tsukemono_ui.get("store")
+        manager = _tsukemono_ui.get("manager")
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "この設定はサーバー内で使用してください。", ephemeral=True
+            )
+            return
+        if store is None or manager is None:
+            await interaction.response.send_message(
+                "設定は現在利用できません。", ephemeral=True
+            )
+            return
+        is_admin = bool(
+            interaction.user.guild_permissions.administrator
+        )
+        if section in ("ducking", "server") and not is_admin:
+            await interaction.response.send_message(
+                "管理者権限が必要です。", ephemeral=True
+            )
+            return
+
+        def server_view_factory(nav_items_factory):
+            return settings_views.create_settings_view(
+                user_data_db,
+                voicevox_all_speaker_choices,
+                music_mix_settings_command,
+                lightweight_tts_available=light_tts is not None,
+                configure_pinned_menu=configure_pinned_reading_menu,
+                request_audio_upload=request_audio_upload,
+                remove_managed_audio=remove_managed_audio,
+                plan_access=entitlement_store,
+                request_global_dictionary=dictionary_add_global_command,
+                client=client,
+                radio_manager=radio_manager,
+                congestion_observer=congestion_observer,
+                application_id=config.discord_application_id,
+                nav_items_factory=nav_items_factory,
+            )
+
+        def personal_panel_factory(nav_items_factory):
+            return personal_settings_views.create_personal_settings_panel(
+                user_data_db,
+                voicevox_all_speaker_choices,
+                interaction.guild.id,
+                interaction.user.id,
+                nav_items_factory=nav_items_factory,
+            )
+
+        embed, view = ohitashi_settings_views.create_unified_settings(
+            guild_id=interaction.guild.id,
+            user_id=interaction.user.id,
+            is_admin=is_admin,
+            ducking_settings=store.load_settings(interaction.guild.id),
+            save_ducking_settings=store.save_settings,
+            on_ducking_changed=lambda gid, s: manager.refresh_guild(gid),
+            server_view_factory=server_view_factory,
+            personal_panel_factory=personal_panel_factory,
+            section=section,
+        )
+        await interaction.response.send_message(
+            embed=embed, view=view, ephemeral=True
+        )
+        view.message = await interaction.original_response()
+
     async def setting_command(interaction: discord.Interaction, action: str | None = None):
         if interaction.guild is None:
             await interaction.response.send_message(
                 "この設定はサーバー内で使用してください。", ephemeral=True
             )
+            return
+        if TSUKEMONO_MODE and action is None:
+            # 統合設定画面のサーバー設定セクションを開く。非管理者は
+            # 従来どおり自分のラジオ局管理パネルへ。
+            if interaction.user.guild_permissions.administrator:
+                await unified_settings_menu(interaction, section="server")
+            else:
+                await interaction.response.send_message(
+                    "自分で作成したラジオ局を管理できます。",
+                    view=radio_views.RadioOwnerSettingsPanel(radio_manager),
+                    ephemeral=True,
+                )
             return
         if not interaction.user.guild_permissions.administrator:
             await interaction.response.send_message(
@@ -1398,6 +1482,10 @@ if __name__ == "__main__":
                 "この設定はサーバー内で使用してください。", ephemeral=True
             )
             return
+        if TSUKEMONO_MODE:
+            # 統合設定画面の個人設定セクションを開く（BOOSTは出さない）。
+            await unified_settings_menu(interaction, section="personal")
+            return
         await interaction.response.defer(ephemeral=True)
         boost_status = None
         if config.control_api_enabled and config.control_api_secret:
@@ -1432,38 +1520,9 @@ if __name__ == "__main__":
         await interaction.edit_original_response(embed=embed, view=view)
         view.message = await interaction.original_response()
 
-    # Tsukemono: メニュー生成時点ではまだ manager/store が無いため、
-    # 後段で埋める holder 経由でダッキング設定・状態を渡す。
-    _tsukemono_ui = {}
-
     async def ducking_settings_menu(interaction: discord.Interaction):
-        store = _tsukemono_ui.get("store")
-        manager = _tsukemono_ui.get("manager")
-        if interaction.guild is None or store is None or manager is None:
-            await interaction.response.send_message(
-                "ダッキング設定は現在利用できません。", ephemeral=True
-            )
-            return
-        if not interaction.user.guild_permissions.administrator:
-            await interaction.response.send_message(
-                "管理者権限が必要です。", ephemeral=True
-            )
-            return
-        from tsukemono.discord_adapter import (
-            ducking_settings_embed,
-            make_ducking_settings_view,
-        )
-
-        settings = store.load_settings(interaction.guild.id)
-        view = make_ducking_settings_view(
-            guild_id=interaction.guild.id,
-            settings=settings,
-            save_settings=store.save_settings,
-            on_settings_changed=lambda gid, s: manager.refresh_guild(gid),
-        )
-        await interaction.response.send_message(
-            embed=ducking_settings_embed(settings), view=view, ephemeral=True
-        )
+        # /tsukemono は統合設定画面の自動音量調整セクションへのエイリアス。
+        await unified_settings_menu(interaction, section="ducking")
 
     def ducking_status_text(guild_id):
         store = _tsukemono_ui.get("store")
@@ -1535,7 +1594,7 @@ if __name__ == "__main__":
             congestion_observer=congestion_observer,
             congestion_admission=congestion_admission,
             application_id=config.discord_application_id,
-            ducking_settings=ducking_settings_menu if TSUKEMONO_MODE else None,
+            ducking_settings=unified_settings_menu if TSUKEMONO_MODE else None,
             ducking_status=ducking_status_text if TSUKEMONO_MODE else None,
         )
     )
@@ -1626,7 +1685,7 @@ if __name__ == "__main__":
 
         @tree.command(
             name="tsukemono",
-            description="外部読み上げBot連携（ダッキング）の設定",
+            description="設定（自動音量調整・サーバー設定・個人設定）",
         )
         async def tsukemono_command(interaction: discord.Interaction):
             await ducking_settings_menu(interaction)

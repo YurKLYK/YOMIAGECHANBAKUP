@@ -91,6 +91,7 @@ def create_personal_settings_panel(
     *,
     boost_status=None,
     boost_request=None,
+    nav_items_factory=None,
 ):
     """所有者限定の個人設定パネルを現在の保存値から作る。"""
     embed = _personal_settings_embed(database, speaker_choices, guild_id, user_id, boost_status)
@@ -220,6 +221,7 @@ def create_personal_settings_panel(
             updated_embed, updated_view = create_personal_settings_panel(
                 database, speaker_choices, guild_id, user_id,
                 boost_status=self.view.boost_status, boost_request=boost_request,
+                nav_items_factory=nav_items_factory,
             )
             updated_view.page = self.view.page
             updated_view.sync_speaker_page()
@@ -252,13 +254,18 @@ def create_personal_settings_panel(
             async def refresh_language(interaction):
                 updated_embed, updated_view = create_personal_settings_panel(
                     database, speaker_choices, guild_id, user_id,
-                    boost_status=self.boost_status, boost_request=boost_request)
+                    boost_status=self.boost_status, boost_request=boost_request,
+                    nav_items_factory=nav_items_factory)
                 await ui_send(interaction.edit_original_response, content=None, embed=updated_embed, view=updated_view)
                 updated_view.message = await interaction.original_response()
 
             language_select = LanguageSelect(personal=True, owner_id=user_id, on_change=refresh_language)
             language_select.row = 4
             self.add_item(language_select)
+            if nav_items_factory is not None:
+                # おひたしEdition 統合設定画面への戻り導線。
+                for item in nav_items_factory():
+                    self.add_item(item)
             self._update_boost_button()
             if tsukemono_mode():
                 # 話者・速度/ピッチ・辞書・BOOST・音声リセットは出さない。
@@ -352,6 +359,7 @@ def create_personal_settings_panel(
                 updated_embed, updated_view = create_personal_settings_panel(
                     database, speaker_choices, guild_id, user_id,
                     boost_status=self.boost_status, boost_request=boost_request,
+                    nav_items_factory=nav_items_factory,
                 )
                 await ui_send(back_interaction.response.edit_message, content=None, embed=updated_embed, view=updated_view)
                 updated_view.message = await back_interaction.original_response()
@@ -370,6 +378,7 @@ def create_personal_settings_panel(
             updated_embed, updated_view = create_personal_settings_panel(
                 database, speaker_choices, guild_id, user_id,
                 boost_status=self.boost_status, boost_request=boost_request,
+                nav_items_factory=nav_items_factory,
             )
             updated_view.message = interaction.message
             await ui_send(interaction.response.edit_message,

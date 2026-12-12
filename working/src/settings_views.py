@@ -44,6 +44,7 @@ def create_settings_view(
     radio_manager=None,
     congestion_observer=None,
     application_id=None,
+    nav_items_factory=None,
 ) -> discord.ui.View:
     """依存するDBと権限判定を共有する設定用 View 群を組み立てる。"""
     # 古い main.py のホットリロードでは、実体の PlanAccessStore ではなく
@@ -1415,6 +1416,7 @@ def create_settings_view(
                 placeholder=ui('ui.5bac47b04b0e'),
                 min_values=1,
                 max_values=1,
+                row=0,
                 options=[
                     discord.SelectOption(**{**option, "emoji": button_emoji(ui('ui.3c9bcd8196fe', v0=option['value']))})
                     for option in visible_setting_options()
@@ -1444,6 +1446,10 @@ def create_settings_view(
             self.setting_select = SettingSelect()
             self.message = None
             self.add_item(self.setting_select)
+            if nav_items_factory is not None:
+                # おひたしEdition 統合設定画面への戻り導線。
+                for item in nav_items_factory():
+                    self.add_item(item)
             if not tsukemono_mode():
                 self.add_item(
                     discord.ui.Button(
