@@ -46,7 +46,6 @@ RADIO_QUALITY_LABELS = {
     "fm": "FMラジオ",
     "sw": "SWラジオ",
 }
-FREE_RADIO_QUALITY_MODES = {"radio", "retro", "fm"}
 PAID_RADIO_QUALITY_MODES = {"high", "broadcast", "am", "sw"}
 
 
@@ -1463,16 +1462,6 @@ class RadioManager:
                 await self.disconnect_voice(guild, reason="radio_leave")
         return True
 
-    async def _notify(self, guild, content):
-        station_id = self.listener_station.get(guild.id)
-        station = self.stations.get(station_id) if station_id else None
-        channel = guild.get_channel(station.announcement_channel_id) if station else None
-        channel = channel or guild.system_channel
-        if channel is not None:
-            try:
-                await channel.send(content, allowed_mentions=discord.AllowedMentions.none())
-            except (discord.Forbidden, discord.HTTPException):
-                pass
 
     async def close(self):
         self._official_stop.set()

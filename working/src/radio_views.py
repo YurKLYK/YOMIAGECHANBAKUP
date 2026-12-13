@@ -4,6 +4,7 @@ from src.custom_emojis import render as ui_emoji
 import discord
 
 from src.radio_service import RADIO_QUALITY_LABELS
+from src.view_guards import check_owner, check_requester_in_guild
 
 
 def broadcast_consent_embed():
@@ -265,16 +266,10 @@ class RadioForumDeleteConfirmView(discord.ui.View):
         self.allow_legacy_admin = bool(allow_legacy_admin)
 
     async def interaction_check(self, interaction):
-        if (
-            interaction.guild is not None
-            and interaction.guild.id == self.guild_id
-            and interaction.user.id == self.requester_id
-        ):
-            return True
-        await interaction.response.send_message(
-            "この画面を開いた本人だけが操作できます。", ephemeral=True
+        return await check_requester_in_guild(
+            interaction, self.requester_id, self.guild_id,
+            "この画面を開いた本人だけが操作できます。",
         )
-        return False
 
     @discord.ui.button(label="削除する", style=discord.ButtonStyle.danger)
     async def delete(self, interaction, _button):
@@ -323,16 +318,10 @@ class RadioForumDeleteSelectView(discord.ui.View):
         self.add_item(select)
 
     async def interaction_check(self, interaction):
-        if (
-            interaction.guild is not None
-            and interaction.guild.id == self.guild_id
-            and interaction.user.id == self.requester_id
-        ):
-            return True
-        await interaction.response.send_message(
-            "この画面を開いた本人だけが操作できます。", ephemeral=True
+        return await check_requester_in_guild(
+            interaction, self.requester_id, self.guild_id,
+            "この画面を開いた本人だけが操作できます。",
         )
-        return False
 
     async def selected(self, interaction):
         station_key = interaction.data["values"][0]
@@ -435,10 +424,7 @@ class PlaylistRadioDeleteView(discord.ui.View):
         self.name = name
 
     async def interaction_check(self, interaction):
-        if interaction.user.id == self.owner_id:
-            return True
-        await interaction.response.send_message("局の作成者だけが操作できます。", ephemeral=True)
-        return False
+        return await check_owner(interaction, self.owner_id, "局の作成者だけが操作できます。")
 
     @discord.ui.button(label="削除する", style=discord.ButtonStyle.danger)
     async def delete(self, interaction, _button):
@@ -571,10 +557,7 @@ class PlaylistRadioManageView(discord.ui.View):
         self.add_item(select)
 
     async def interaction_check(self, interaction):
-        if interaction.user.id == self.owner_id:
-            return True
-        await interaction.response.send_message("局の作成者だけが操作できます。", ephemeral=True)
-        return False
+        return await check_owner(interaction, self.owner_id, "局の作成者だけが操作できます。")
 
     async def selected(self, interaction):
         playlist_id = int(interaction.data["values"][0])
@@ -598,10 +581,7 @@ class PlaylistRadioMenuView(discord.ui.View):
         self.owner_id = int(owner_id)
 
     async def interaction_check(self, interaction):
-        if interaction.user.id == self.owner_id:
-            return True
-        await interaction.response.send_message("この画面を開いた本人だけが操作できます。", ephemeral=True)
-        return False
+        return await check_owner(interaction, self.owner_id, "この画面を開いた本人だけが操作できます。")
 
     @discord.ui.button(label="新しい局を作る", emoji=ui_emoji("➕"), style=discord.ButtonStyle.success)
     async def create(self, interaction, _button):

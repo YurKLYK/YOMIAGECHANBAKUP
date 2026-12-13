@@ -386,10 +386,6 @@ def reload_runtime_music_modules(bot: commands.Bot) -> int:
     # 長時間動作するサービスもDBモジュールを参照しているため、サービスより先に
     # 同じモジュールを再読み込みしてマイグレーションを実行する。
     # 旧Cogからの最初の !ysync でも新しい再読み込み処理が有効になる。
-    schema_module = sys.modules.get("src.user_data_schema")
-    if schema_module is not None:
-        importlib.reload(schema_module)
-        runtime_reload_count += 1
     database_module = getattr(runtime, "user_data_db", None)
     if database_module is not None:
         database_module = importlib.reload(database_module)

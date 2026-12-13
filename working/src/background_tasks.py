@@ -2,7 +2,7 @@ import asyncio
 import logging
 import time
 from datetime import datetime
-from typing import Any, Awaitable, Callable
+from typing import Awaitable, Callable
 from zoneinfo import ZoneInfo
 
 import discord
@@ -11,23 +11,6 @@ from src.i18n import ui, ui_send
 
 
 logger = logging.getLogger(__name__)
-
-
-def ensure_supervised_task(
-    client: Any,
-    reporter: Any,
-    attribute: str,
-    task_factory: Callable[[], Awaitable[Any]],
-    label: str,
-) -> Any:
-    """稼働中のタスクを維持し、未起動または終了済みなら監視付きで起動する。"""
-    current_task = getattr(client, attribute, None)
-    if current_task is not None and not current_task.done():
-        return current_task
-
-    task = reporter.supervise(task_factory, label)
-    setattr(client, attribute, task)
-    return task
 
 
 def displayed_guild_count(client) -> int:

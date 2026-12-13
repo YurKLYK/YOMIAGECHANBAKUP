@@ -450,68 +450,6 @@ def is_radio_forum_station_suppressed(station_key):
     ) is not None
 
 
-def set_radio_forum_thread(station_id, thread_id, *, playlist=False):
-    table = "playlist_radio_stations" if playlist else "radio_stations"
-    key = "id" if playlist else "guild_id"
-    with _LOCK:
-        conn = _connect()
-        try:
-            row = conn.execute(
-                f"SELECT guild_id FROM {table} WHERE {key}=?",
-                (int(station_id),),
-            ).fetchone()
-            conn.execute(
-                f"UPDATE {table} SET forum_thread_id=? WHERE {key}=?",
-                (int(thread_id) if thread_id else None, int(station_id)),
-            )
-            if row and thread_id:
-                station_key = (
-                    f"playlist:{int(station_id)}" if playlist
-                    else f"live:{int(station_id)}"
-                )
-                conn.execute(
-                    "INSERT INTO radio_forum_threads(target_guild_id,station_key,thread_id) "
-                    "VALUES(?,?,?) ON CONFLICT(target_guild_id,station_key) DO UPDATE SET "
-                    "thread_id=excluded.thread_id",
-                    (int(row[0]), station_key, int(thread_id)),
-                )
-            conn.commit()
-        finally:
-            conn.close()
-
-
-def is_radio_forum_thread(thread_id):
-    return find_radio_forum_thread(thread_id) is not None
-
-
-def get_official_radio_forum_thread(guild_id):
-    row = _fetch_one(
-        "SELECT thread_id FROM official_radio_forum_threads WHERE guild_id=?",
-        (int(guild_id),),
-    )
-    return row[0] if row else None
-
-
-def set_official_radio_forum_thread(guild_id, thread_id):
-    with _LOCK:
-        conn = _connect()
-        try:
-            conn.execute(
-                "INSERT INTO official_radio_forum_threads(guild_id,thread_id) VALUES(?,?) "
-                "ON CONFLICT(guild_id) DO UPDATE SET thread_id=excluded.thread_id",
-                (int(guild_id), int(thread_id)),
-            )
-            conn.execute(
-                "INSERT INTO radio_forum_threads(target_guild_id,station_key,thread_id) "
-                "VALUES(?, 'official', ?) ON CONFLICT(target_guild_id,station_key) "
-                "DO UPDATE SET thread_id=excluded.thread_id",
-                (int(guild_id), int(thread_id)),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-
-
 def _connect():
     if os.getenv("YOMIAGE_SHARED_SETTINGS_API", "").lower() in {"1", "true", "yes", "on"}:
         from .remote_db import RemoteConnection
@@ -1520,33 +1458,6 @@ def clear_user_voice_settings(guild_id, user_id):
             conn.close()
 
 
-def list_user_voice_overrides(guild_id):
-    """Return only explicit per-user voice overrides for dashboard sync."""
-    conn = _connect()
-    try:
-        rows = conn.execute(
-            """
-            SELECT user_id, speaker_override, speed_override, pitch_override
-            FROM user_settings
-            WHERE guild_id=?
-              AND (speaker_override IS NOT NULL
-                   OR speed_override IS NOT NULL
-                   OR pitch_override IS NOT NULL)
-            """,
-            (guild_id,),
-        ).fetchall()
-        return {
-            str(user_id): {
-                "speaker": None if speaker is None else int(speaker),
-                "speed": None if speed is None else float(speed),
-                "pitch": None if pitch is None else int(pitch),
-            }
-            for user_id, speaker, speed, pitch in rows
-        }
-    finally:
-        conn.close()
-
-
 def set_bot_state(key, value):
     with _LOCK:
         conn = _connect()
@@ -2400,15 +2311,6 @@ def get_music_title_announce_enabled(guild_id):
     return _get_guild_bool_setting(guild_id, "music_title_announce_enabled", False)
 
 
-def set_voice_member_notice_template(guild_id, template):
-    _set_guild_setting(guild_id, "voice_member_notice_template", str(template))
-
-
-def get_voice_member_notice_template(guild_id):
-    value = _get_guild_value_setting(guild_id, "voice_member_notice_template")
-    return str(value) if value else "{name}さんが{action}しました"
-
-
 SYSTEM_MESSAGE_DEFAULTS = {
     "member_join": "{name}さんが入室しました",
     "member_leave": "{name}さんが退出しました",
@@ -2455,13 +2357,6 @@ def get_system_message_template(guild_id, message_key):
         return default
     finally:
         conn.close()
-
-
-def get_system_message_templates(guild_id):
-    return {
-        key: get_system_message_template(guild_id, key)
-        for key in SYSTEM_MESSAGE_DEFAULTS
-    }
 
 
 def get_guild_tts_engine(guild_id):
@@ -2597,17 +2492,6 @@ def delete_guild_dictionary_entry(guild_id, word):
             return cur.rowcount > 0
         finally:
             conn.close()
-
-
-def list_guild_dictionary_entries(guild_id, limit=30):
-    conn = _connect()
-    try:
-        return conn.execute(
-            "SELECT word, reading FROM guild_dictionary WHERE guild_id=? ORDER BY word LIMIT ?",
-            (guild_id, limit),
-        ).fetchall()
-    finally:
-        conn.close()
 
 
 def set_user_dictionary_entry(guild_id, user_id, word, reading):

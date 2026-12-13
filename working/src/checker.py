@@ -4,10 +4,6 @@ import re
 URL_PATTERN = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 
 
-def is_url(text):
-    return bool(URL_PATTERN.fullmatch(text.strip()))
-
-
 def replace_urls(text, replacement="URL"):
     return URL_PATTERN.sub(replacement, text)
 

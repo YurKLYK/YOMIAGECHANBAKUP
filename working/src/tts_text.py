@@ -50,12 +50,6 @@ def _strip_discord_markdown(text: str, read_custom_emoji_names: bool = False) ->
     return _MARKDOWN_MARKS.sub("", text)
 
 
-def strip_custom_emojis(value) -> str:
-    """Remove Discord custom emoji markup before other text conversions."""
-    text = unescape(str(value or ""))
-    return _BARE_CUSTOM_EMOJI.sub(" ", _CUSTOM_EMOJI.sub(" ", text))
-
-
 def render_custom_emojis(value, *, read_custom_emoji_names: bool = False) -> str:
     """Keep only custom emoji names when enabled; never keep their IDs."""
     text = unescape(str(value or ""))
