@@ -4,6 +4,7 @@ import copy
 import logging
 
 from src.custom_emojis import render as ui_emoji
+from src.view_guards import check_bot_admin, check_bot_admin_owner
 
 import discord
 
@@ -141,10 +142,9 @@ def create_admin_control_view(
                 super().__init__(timeout=300)
 
             async def interaction_check(self, interaction):
-                if not is_bot_admin(interaction.user):
-                    await interaction.response.send_message("この管理パネルを使う権限がありません。", ephemeral=True)
-                    return False
-                return True
+                return await check_bot_admin(
+                    interaction, is_bot_admin, "この管理パネルを使う権限がありません。"
+                )
 
             @discord.ui.button(label="プラン付与", style=discord.ButtonStyle.success)
             async def grant(self, interaction, _button):
@@ -166,10 +166,9 @@ def create_admin_control_view(
             super().__init__(timeout=600)
 
         async def interaction_check(self, interaction):
-            if not is_bot_admin(interaction.user):
-                await interaction.response.send_message("この管理パネルを使う権限がありません。", ephemeral=True)
-                return False
-            return True
+            return await check_bot_admin(
+                interaction, is_bot_admin, "この管理パネルを使う権限がありません。"
+            )
 
         @discord.ui.button(label="メンテナンス", style=discord.ButtonStyle.secondary, emoji=ui_emoji("🔧"), row=0)
         async def maintenance(self, interaction, _button):
@@ -244,10 +243,9 @@ def create_congestion_view(is_bot_admin, policy_record, get_policy, set_policy, 
             self.used = False
 
         async def interaction_check(self, interaction):
-            if not is_bot_admin(interaction.user) or interaction.user.id != self.owner_id:
-                await interaction.response.send_message("この操作を行う権限がありません。", ephemeral=True)
-                return False
-            return True
+            return await check_bot_admin_owner(
+                interaction, is_bot_admin, self.owner_id, "この操作を行う権限がありません。"
+            )
 
         @discord.ui.button(label="プラン設定を保存", style=discord.ButtonStyle.primary)
         async def confirm(self, interaction, _button):
@@ -412,10 +410,9 @@ def create_congestion_view(is_bot_admin, policy_record, get_policy, set_policy, 
             self.used = False
 
         async def interaction_check(self, interaction):
-            if not is_bot_admin(interaction.user) or interaction.user.id != self.owner_id:
-                await interaction.response.send_message("この操作を行う権限がありません。", ephemeral=True)
-                return False
-            return True
+            return await check_bot_admin_owner(
+                interaction, is_bot_admin, self.owner_id, "この操作を行う権限がありません。"
+            )
 
         @discord.ui.button(label="緊急停止を確定", style=discord.ButtonStyle.danger)
         async def confirm(self, interaction, _button):
@@ -449,10 +446,9 @@ def create_congestion_view(is_bot_admin, policy_record, get_policy, set_policy, 
             self.used = False
 
         async def interaction_check(self, interaction):
-            if not is_bot_admin(interaction.user) or interaction.user.id != self.owner_id:
-                await interaction.response.send_message("この操作を行う権限がありません。", ephemeral=True)
-                return False
-            return True
+            return await check_bot_admin_owner(
+                interaction, is_bot_admin, self.owner_id, "この操作を行う権限がありません。"
+            )
 
         @discord.ui.button(label="停止状態を解除", style=discord.ButtonStyle.primary)
         async def confirm(self, interaction, _button):
@@ -487,10 +483,9 @@ def create_congestion_view(is_bot_admin, policy_record, get_policy, set_policy, 
             self.used = False
 
         async def interaction_check(self, interaction):
-            if not is_bot_admin(interaction.user) or interaction.user.id != self.owner_id:
-                await interaction.response.send_message("この操作を行う権限がありません。", ephemeral=True)
-                return False
-            return True
+            return await check_bot_admin_owner(
+                interaction, is_bot_admin, self.owner_id, "この操作を行う権限がありません。"
+            )
 
         @discord.ui.button(label="変更を確定", style=discord.ButtonStyle.primary)
         async def confirm(self, interaction, _button):
@@ -529,10 +524,9 @@ def create_congestion_view(is_bot_admin, policy_record, get_policy, set_policy, 
             self.used = False
 
         async def interaction_check(self, interaction):
-            if not is_bot_admin(interaction.user) or interaction.user.id != self.owner_id:
-                await interaction.response.send_message("この操作を行う権限がありません。", ephemeral=True)
-                return False
-            return True
+            return await check_bot_admin_owner(
+                interaction, is_bot_admin, self.owner_id, "この操作を行う権限がありません。"
+            )
 
         @discord.ui.button(label="変更を確定", style=discord.ButtonStyle.primary)
         async def confirm(self, interaction, _button):
@@ -568,10 +562,9 @@ def create_congestion_view(is_bot_admin, policy_record, get_policy, set_policy, 
             self.used = False
 
         async def interaction_check(self, interaction):
-            if not is_bot_admin(interaction.user) or interaction.user.id != self.owner_id:
-                await interaction.response.send_message("この操作を行う権限がありません。", ephemeral=True)
-                return False
-            return True
+            return await check_bot_admin_owner(
+                interaction, is_bot_admin, self.owner_id, "この操作を行う権限がありません。"
+            )
 
         @discord.ui.button(label="変更を確定", style=discord.ButtonStyle.primary)
         async def confirm(self, interaction, _button):
@@ -641,10 +634,9 @@ def create_congestion_view(is_bot_admin, policy_record, get_policy, set_policy, 
                 self.add_item(InstanceSelect())
 
         async def interaction_check(self, interaction):
-            if not is_bot_admin(interaction.user):
-                await interaction.response.send_message("この管理パネルを使う権限がありません。", ephemeral=True)
-                return False
-            return True
+            return await check_bot_admin(
+                interaction, is_bot_admin, "この管理パネルを使う権限がありません。"
+            )
 
         @discord.ui.button(label="待機列オン・オフ", style=discord.ButtonStyle.secondary)
         async def queue_toggle(self, interaction, _button):

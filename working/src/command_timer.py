@@ -2,7 +2,6 @@ from src.i18n import ui, ui_join, ui_send, locale_context
 import time
 
 import discord
-from discord import app_commands
 
 from src import timer_utils
 
@@ -60,20 +59,3 @@ def create_timer_handler(database):
     return timer_command
 
 
-def register_timer_command(tree: app_commands.CommandTree, database) -> None:
-    timer_handler = create_timer_handler(database)
-
-    @tree.command(name="timer", description=ui('ui.647189cdc326'))
-    @app_commands.describe(
-        duration=ui('ui.2bbdde5abf5d'),
-        label=ui('ui.7789b998aec5'),
-        cancel=ui('ui.5b12f303c8af'),
-    )
-    @locale_context
-    async def timer_command(
-        interaction: discord.Interaction,
-        duration: str | None = None,
-        label: str | None = None,
-        cancel: int | None = None,
-    ):
-        await timer_handler(interaction, duration, label, cancel)

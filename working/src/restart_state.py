@@ -34,7 +34,6 @@ def voice_restart_notice(reason="maintenance"):
     return f"{purpose}、これから再起動します。しばらく読み上げに応答しません。再接続までお待ちください。"
 
 
-VOICE_RESTART_NOTICE = voice_restart_notice("maintenance")
 
 
 async def announce_voice_restart(client, voice_playback, *, reason="maintenance", notice_timeout=30.0, playback_grace=12.0):

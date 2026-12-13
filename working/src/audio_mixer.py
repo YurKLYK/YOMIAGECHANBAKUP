@@ -103,16 +103,6 @@ class MusicSpeechMixer(discord.AudioSource):
             )
             self._music_gain = min(self._music_gain, self.music_volume)
 
-    def performance_activity(self):
-        """Nonblocking numeric state for optional telemetry; None means unavailable."""
-        if not self._lock.acquire(blocking=False):
-            return None
-        try:
-            music = not self._closed and self._background is not None and not self._background_paused
-            speech = self._foreground is not None or bool(self._foreground_overlays)
-            return music, music and speech
-        finally:
-            self._lock.release()
 
     @property
     def closed(self):

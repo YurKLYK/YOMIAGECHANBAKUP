@@ -41,31 +41,6 @@ def _load() -> tuple[dict[str, str], re.Pattern[str] | None]:
         return entries, pattern
 
 
-def clear_cache() -> None:
-    global _CACHE
-    with _LOCK:
-        _CACHE = None
-
-
-def apply_common(text: str) -> str:
-    """Apply reviewed common entries once, with longest-match semantics."""
-    entries, pattern = _load()
-    if not pattern:
-        return text
-
-    # Do not rewrite URLs or inline code.  Splitting keeps replacement output
-    # out of the matcher, so substitutions cannot chain into another entry.
-    protected = re.compile(r"https?://\S+|`[^`\n]*`")
-    parts: list[str] = []
-    cursor = 0
-    for match in protected.finditer(text):
-        parts.append(_replace(text[cursor:match.start()], entries, pattern))
-        parts.append(match.group(0))
-        cursor = match.end()
-    parts.append(_replace(text[cursor:], entries, pattern))
-    return "".join(parts)
-
-
 def common_entries() -> dict[str, str]:
     """Return a snapshot for composing a higher-priority dictionary pass."""
     return dict(_load()[0])
