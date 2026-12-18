@@ -1,4 +1,11 @@
 discord.py[voice]==2.7.1
+# davey 0.2.0 breaks discord.py 2.7.1 DAVE sending: the MLS session
+# reaches active/epoch>=1 but session.ready stays False, so
+# can_encrypt never becomes True and opus goes out without DAVE
+# encryption (receivers hear silence, speaking ring still lights).
+# Verified on the Ohitashi beta CT 2026-12-11; 0.1.7 becomes ready.
+# Pin until discord.py/davey agree on ready semantics again.
+davey==0.1.7
 # PyPI 0.5.2a179 cannot decrypt Discord's DAVE voice packets on discord.py
 # 2.7.x and terminates with OpusError("corrupted stream"). Pin upstream PR #58
 # until the receive extension publishes the DAVE fix.

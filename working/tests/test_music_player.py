@@ -5,7 +5,7 @@ import time
 from unittest.mock import AsyncMock, Mock, patch
 
 from src.audio_mixer import MusicSpeechMixer
-from src.music_player import MusicPlayer, MusicSourceUnavailable, MusicTrack, _ApplePlaylistSchema, _MusicSource, _extraction_error
+from src.music_player import MusicPlayer, MusicSourceUnavailable, MusicTrack, _ApplePlaylistSchema, _MusicSource, _extraction_error, _ffmpeg_supports_extended_reconnect, music_before_options
 
 
 class MusicPlayerTest(unittest.IsolatedAsyncioTestCase):
@@ -1101,6 +1101,45 @@ class MusicPlayerTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(await restore)
         self.assertEqual(list(player.queue), [live_track])
+
+
+class MusicBeforeOptionsTest(unittest.TestCase):
+    def setUp(self):
+        _ffmpeg_supports_extended_reconnect.cache_clear()
+        self.addCleanup(_ffmpeg_supports_extended_reconnect.cache_clear)
+
+    def options_with_help(self, help_text):
+        result = Mock(stdout=help_text, stderr="")
+        with patch("src.music_player.subprocess.run", return_value=result) as run:
+            options = music_before_options("ffmpeg-test")
+            # 2回目はキャッシュされ、ffmpeg を再実行しない。
+            self.assertEqual(music_before_options("ffmpeg-test"), options)
+            run.assert_called_once()
+        return options
+
+    def test_extended_reconnect_options_included_when_supported(self):
+        options = self.options_with_help(
+            "-reconnect_max_retries  <int>  ...\n-reconnect_delay_total_max  <int>  ...\n"
+        )
+        self.assertIn("-reconnect_max_retries 6", options)
+        self.assertIn("-reconnect_delay_total_max 30", options)
+        self.assertIn("-reconnect_delay_max 5", options)
+
+    def test_extended_reconnect_options_omitted_on_ffmpeg_51(self):
+        # ffmpeg 5.1 の protocol=http ヘルプには新しい2オプションが無い。
+        options = self.options_with_help(
+            "-reconnect  <boolean>  ...\n-reconnect_delay_max  <int>  ...\n"
+        )
+        self.assertNotIn("reconnect_max_retries", options)
+        self.assertNotIn("reconnect_delay_total_max", options)
+        self.assertIn("-rw_timeout 20000000", options)
+        self.assertIn("-reconnect_on_network_error 1", options)
+
+    def test_detection_failure_falls_back_to_supported_set(self):
+        with patch("src.music_player.subprocess.run", side_effect=OSError("missing")):
+            options = music_before_options("ffmpeg-missing")
+        self.assertNotIn("reconnect_max_retries", options)
+        self.assertIn("-reconnect 1", options)
 
 
 if __name__ == "__main__":
