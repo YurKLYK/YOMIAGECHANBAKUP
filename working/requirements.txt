@@ -17,5 +17,5 @@ torch==2.8.0+cpu
 transformers==4.57.1
 fugashi==1.5.2
 unidic-lite==1.0.8
-yt-dlp==2026.8.19
+yt-dlp==2026.11.23
 faster-whisper==1.2.1
